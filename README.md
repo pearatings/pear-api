@@ -130,3 +130,8 @@ All errors subclass `pearatings.PearError` and carry `.status_code`:
 `InvalidRequestError` (bad parameters), `RateLimitError` (over your tier's limit; `.retry_after` says how many
 seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` names it: `"plus"`, `"pro"` or
 `"max"`), `APIError` (anything else, e.g. data not available out of season).
+
+## Help
+
+Join the [PEARatings Discord](https://discord.gg/eSknrFMZZU): ask questions in `#api-help` and report problems in
+`#bug-reports`. Never post your API key there. Billing and account questions: pearatings@gmail.com.
