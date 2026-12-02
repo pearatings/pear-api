@@ -1,15 +1,17 @@
 """Offline tests: no network, the HTTP session is replaced by a fake that records requests."""
 import json
+import warnings
 
 import pandas as pd
 import pytest
 
 from pearatings import AuthenticationError, NotFoundError, Pear, RateLimitError, TierError
+from pearatings.client import _name
 
 
 class FakeResponse:
-    def __init__(self, status=200, body=None, content=b""):
-        self.status_code, self._body, self.content, self.headers = status, body, content, {}
+    def __init__(self, status=200, body=None, content=b"", headers=None):
+        self.status_code, self._body, self.content, self.headers = status, body, content, headers or {}
         self.text, self.reason = json.dumps(body), "reason"
 
     def json(self):
@@ -27,9 +29,28 @@ class FakeSession:
         return self.response
 
 
-def client(response):
-    pear = Pear(api_key="k", base_url="http://api.test/")
-    pear.session = FakeSession(response)
+class Routes(FakeSession):
+    """Answers by path: {"baseball/d1/teams": body or FakeResponse or a function of the call}. An unknown path
+    is a 404."""
+
+    def __init__(self, routes):
+        super().__init__(None)
+        self.routes = routes
+
+    def request(self, method, url, params=None, json=None, timeout=None):
+        super().request(method, url, params, json, timeout)
+        answer = self.routes.get(url.split("/v1/", 1)[1], FakeResponse(404, {"detail": "not found"}))
+        if callable(answer):
+            answer = answer(self.calls[-1])
+        return answer if isinstance(answer, FakeResponse) else FakeResponse(body=answer)
+
+    def paths(self):
+        return [c["url"].split("/v1/", 1)[1] for c in self.calls]
+
+
+def client(response, **kwargs):
+    pear = Pear(api_key="k", base_url="http://api.test/", **kwargs)
+    pear.session = response if isinstance(response, FakeSession) else FakeSession(response)
     return pear
 
 
@@ -46,32 +67,110 @@ def test_base_url_from_env(monkeypatch):
     assert Pear(api_key="k").base_url == "http://127.0.0.1:8001"
 
 
-def test_table_endpoint_returns_dataframe_with_attrs():
-    pear = client(FakeResponse(body={"teams": [{"Team": "LSU", "power_rating": 6.1}], "date": "May 1", "count": 1}))
+def test_one_name_per_thing():
+    assert [_name(c) for c in ("Team", "power_rating", "Rating", "tsr", "PRR", "tsr_rank", "Conference", "Season",
+                               "PCR", "PCR_Score", "GQI", "PEAR", "Spread", "Date", "is_conference_game", "K/BB",
+                               "2B", "stats.HR", "home.team", "expected.home.xR", "home_wp", "year", "Round 2")] == [
+        "team", "rating", "rating", "rating", "rating_rank", "rating_rank", "conference", "season", "pcr",
+        "pcr_score", "gqi", "line", "spread", "date", "conference_game", "k_bb", "2b", "hr", "home_team",
+        "expected_home_xr", "home_win_prob", "season", "round_2"]
+
+
+def test_table_has_one_set_of_names_and_iso_dates():
+    body = {"teams": [{"Team": "LSU", "power_rating": 6.1, "PCR": 4, "Conference": "SEC"}], "date": "May 1, 2027",
+            "count": 1}
+    pear = client(FakeResponse(body=body))
     df = pear.ratings(sport="softball", division="d2")
-    assert isinstance(df, pd.DataFrame) and df.loc[0, "Team"] == "LSU"
-    assert df.attrs == {"date": "May 1", "count": 1}
+    assert list(df.columns) == ["team", "rating", "pcr", "conference"] and df.loc[0, "team"] == "LSU"
+    assert df.attrs == {"date": "2027-05-01", "count": 1}
     assert pear.session.calls[0]["url"] == "http://api.test/v1/softball/d2/ratings"
+    games = client(FakeResponse(body={"games": [{"Date": "2026-04-18", "PEAR": "LSU -1.2", "GQI": 9.1,
+                                                 "Location": "Neutral", "home_win_prob": 0.6}],
+                                      "date": "April 18th, 2026"})).games("2026-04-18")
+    assert games.iloc[0].to_dict() == {"date": "2026-04-18", "line": "LSU -1.2", "gqi": 9.1, "neutral": True,
+                                       "home_win_prob": 0.6}
+    assert games.attrs["date"] == "2026-04-18"
 
 
 def test_none_params_are_dropped_and_names_are_escaped():
-    pear = client(FakeResponse(body={"team": {}, "upcoming_games": [], "recent_games": []}))
-    pear.team("Texas A&M")
-    call = pear.session.calls[0]
-    assert call["url"].endswith("/v1/baseball/d1/team/Texas%20A%26M")
+    pear = client(FakeResponse(body={"games": [{"date": "2026-02-13", "venue": "home", "runs": 3, "opp_runs": 1}]}))
+    log = pear.team_game_log("Texas A&M")
+    assert pear.session.calls[0]["url"].endswith("/v1/baseball/d1/team/Texas%20A%26M/game-log")
+    assert list(log.columns) == ["date", "location", "team_score", "opp_score"]
     pear.games(date=None, team="LSU")
     assert pear.session.calls[1]["params"] == {"team": "LSU"}
     pear.games(__import__("datetime").date(2026, 4, 18))
     assert pear.session.calls[2]["params"] == {"date": "2026-04-18", "season": 2026}
 
 
-def test_nested_records_become_flat_frames():
-    body = {"schedule": [{"Opponent": "UNO", "record": {"wins": 3}}], "metrics": {"pcr": 4}}
-    out = client(FakeResponse(body=body)).team_schedule("LSU")
-    assert list(out["schedule"].columns) == ["Opponent", "record.wins"] and out["metrics"] == {"pcr": 4}
+def test_team_schedule_is_one_table():
+    body = {"team_name": "LSU", "data_date": "June 23, 2026",
+            "schedule": [{"date": "2026-02-13T00:00:00", "location": "Home", "pear": "LSU -7.8", "gqi": 5.2,
+                          "opponent_tsr": 218, "is_conference_game": False}]}
+    pear = client(FakeResponse(body=body))
+    df = pear.team_schedule("LSU", 2026)
+    assert df.iloc[0].to_dict() == {"date": "2026-02-13", "location": "home", "line": "LSU -7.8", "gqi": 5.2,
+                                    "opponent_rating_rank": 218, "conference_game": False}
+    assert df.attrs == {"team": "LSU", "date": "2026-06-23"}
+    assert pear.session.calls[0]["json"] == {"team_name": "LSU", "season": 2026}
 
 
-def test_players_pages_until_total():
+def test_matchup_probabilities_are_zero_to_one():
+    body = {"spread": 0.09, "formatted_spread": "Florida -0.09", "home_win_prob": 50.72, "away_win_prob": 49.28,
+            "game_quality": 9.9, "home_pr": 5.46, "away_pr": 6.17}
+    assert client(FakeResponse(body=body)).matchup("LSU", "Florida") == {
+        "spread": 0.09, "line": "Florida -0.09", "home_win_prob": 0.5072, "away_win_prob": 0.4928, "gqi": 9.9,
+        "home_rating": 5.46, "away_rating": 6.17}
+    sim = client(FakeResponse(body={"team_name": "LSU", "data_date": "January 01, 2027", "expected_wins": 38.6,
+                                    "distribution": [{"wins": 38, "probability": 60.0},
+                                                     {"wins": 39, "probability": 40.0}]})).simulate_wins("LSU")
+    assert sim["team"] == "LSU" and sim["date"] == "2027-01-01"
+    assert sim["distribution"]["probability"].tolist() == [0.6, 0.4]
+    probs = client(FakeResponse(body={"conference": "SEC", "columns": ["Round 2", "Champion"], "seedRatings": {},
+                                      "teams": [{"Team": "LSU", "Round 2": 100.0, "Champion": 18.5}]})
+                   ).conference_tournament_probs("SEC")
+    assert probs["columns"] == ["round_2", "champion"] and "seed_ratings" in probs
+    assert probs["teams"].iloc[0].to_dict() == {"team": "LSU", "round_2": 1.0, "champion": 0.185}
+
+
+def test_a_misspelled_team_is_corrected_and_an_unknown_one_gets_suggestions():
+    teams = {"teams": ["LSU", "Mississippi St.", "Mississippi Val.", "Texas A&M"]}
+
+    def roster(call):
+        known = call["params"]["team"] in teams["teams"]
+        return {"players": [{"player": "x"}] if known else [], "team": call["params"]["team"]}
+
+    pear = client(Routes({"baseball/d1/teams": teams, "baseball/d1/roster": roster}))
+    assert len(pear.roster("texas a & m", 2026)) == 1
+    assert [c["params"].get("team") for c in pear.session.calls] == ["texas a & m", None, "Texas A&M"]
+    with pytest.raises(NotFoundError) as e:
+        pear.roster("Mississippi State", 2026)
+    assert 'Did you mean "Mississippi St."' in str(e.value) and e.value.status_code == 404
+    assert pear.session.paths().count("baseball/d1/teams") == 1   # the list is fetched once per client
+    assert pear.roster("LSU", 2026).loc[0, "player"] == "x"       # a right name costs no extra call
+    before = len(pear.session.calls)
+    assert pear.roster("LSU", 2026) is not None and len(pear.session.calls) == before + 1
+
+
+def test_a_real_team_with_no_data_is_not_an_error():
+    pear = client(Routes({"baseball/d1/teams": {"teams": ["LSU"]}, "baseball/d1/roster": {"players": []}}))
+    assert pear.roster("LSU", 2009).empty
+
+
+def test_matchup_checks_both_names():
+    def matchup(call):
+        ok = {call["json"]["away_team"], call["json"]["home_team"]} <= {"LSU", "Florida"}
+        return {"spread": 1.0, "home_win_prob": 55.0} if ok else FakeResponse(404, {"detail": "Team not found"})
+
+    pear = client(Routes({"baseball/d1/teams": {"teams": ["LSU", "Florida", "Florida St."]},
+                          "baseball/d1/matchup": matchup}))
+    assert pear.matchup("lsu", "florida")["home_win_prob"] == 0.55
+    with pytest.raises(NotFoundError) as e:
+        pear.matchup("LSU", "Florida Gators")
+    assert '"Florida Gators"' in str(e.value) and "Did you mean" in str(e.value)
+
+
+def test_players_default_is_one_call_of_200_and_none_fetches_all():
     pages = [{"total": 3, "players": [{"n": 1}, {"n": 2}]}, {"total": 3, "players": [{"n": 3}]}]
 
     class Paging(FakeSession):
@@ -79,18 +178,27 @@ def test_players_pages_until_total():
             super().request(*a, **k)
             return FakeResponse(body=dict(pages[len(self.calls) - 1]))
 
-    pear = Pear(api_key="k", base_url="http://api.test")
-    pear.session = Paging(None)
-    df = pear.players(season=2026, conferences=["SEC", "ACC"])
+    pear = client(Paging(None))
+    df = pear.players(season=2026, conferences=["SEC", "ACC"], limit=None)
     assert df["n"].tolist() == [1, 2, 3]
     assert pear.session.calls[0]["params"]["conferences"] == "SEC,ACC"
     assert pear.session.calls[1]["params"]["offset"] == 2
+    pear = client(FakeResponse(body={"total": 900, "season": 2026, "players": [{"HR": 1}] * 200}))
+    df = pear.players(2026, sort="p_era")
+    assert len(df) == 200 and len(pear.session.calls) == 1 and list(df.columns) == ["hr"]
+    assert pear.session.calls[0]["params"]["limit"] == 200 and pear.session.calls[0]["params"]["sort"] == "p_ERA"
 
 
-def test_records_one_row_per_team():
-    body = {"records": {"LSU": {"wins": 5, "losses": 1}, "UNO": {"wins": 2, "losses": 4}}}
-    df = client(FakeResponse(body=body)).records()
-    assert df.columns[0] == "Team" and df.set_index("Team").loc["UNO", "losses"] == 4
+def test_players_default_season_is_the_newest_with_stats():
+    def players(call):
+        if call["params"].get("season") == 2026:
+            return {"total": 1, "season": 2026, "latest_season": 2026, "players": [{"player": "x"}]}
+        return {"total": 0, "season": 2027, "latest_season": 2026, "players": []}
+
+    pear = client(Routes({"baseball/d1/players": players}))
+    df = pear.players()
+    assert len(df) == 1 and df.attrs["season"] == 2026
+    assert [c["params"].get("season") for c in pear.session.calls] == [None, 2026]
 
 
 @pytest.mark.parametrize("status,error", [(401, AuthenticationError), (403, AuthenticationError), (404, NotFoundError),
@@ -106,7 +214,7 @@ def test_bad_division_fails_before_any_request():
     with pytest.raises(ValueError):
         pear.ratings(sport="softball", division="naia")
     with pytest.raises(ValueError):
-        pear.tournament_team("X", division="d2")
+        pear.history(division="d2")   # every team at once is D1 only
     assert pear.session.calls == []
 
 
@@ -114,17 +222,37 @@ def test_logo_returns_bytes():
     assert client(FakeResponse(content=b"\x89PNG")).logo("LSU") == b"\x89PNG"
 
 
-def test_rate_limit_carries_retry_after():
-    resp = FakeResponse(status=429, body={"detail": "Rate limit: 60 requests per minute"})
-    resp.headers = {"Retry-After": "17"}
+def test_per_minute_limit_is_waited_on_and_the_call_sent_again(monkeypatch):
+    slept = []
+    monkeypatch.setattr("pearatings.client.time.sleep", slept.append)
+    answers = [FakeResponse(429, {"detail": "Rate limit: 10 requests per minute"}, headers={"Retry-After": "17"}),
+               FakeResponse(body={"teams": [{"Team": "LSU"}]})]
+
+    class Limited(FakeSession):
+        def request(self, *a, **k):
+            super().request(*a, **k)
+            return answers[len(self.calls) - 1]
+
+    pear = client(Limited(None))
+    assert pear.ratings().loc[0, "team"] == "LSU" and slept == [18] and len(pear.session.calls) == 2
+
+
+def test_rate_limit_raises_without_wait_and_for_the_monthly_limit(monkeypatch):
+    monkeypatch.setattr("pearatings.client.time.sleep", lambda s: pytest.fail("slept"))
+    minute = FakeResponse(429, {"detail": "Rate limit: 60 requests per minute"}, headers={"Retry-After": "17"})
     with pytest.raises(RateLimitError) as e:
-        client(resp).ratings()
+        client(minute, wait=False).ratings()
     assert e.value.retry_after == 17
+    month = FakeResponse(429, {"detail": "Monthly limit reached"}, headers={"Retry-After": "864000"})
+    with pytest.raises(RateLimitError) as e:
+        client(month).ratings()
+    assert e.value.retry_after == 864000
 
 
-def test_account_and_portal():
+def test_account_and_portal(monkeypatch):
+    monkeypatch.setattr("webbrowser.open", lambda url: pytest.fail("opened a browser"))
     pear = client(FakeResponse(body={"url": "https://billing.stripe.com/p/session/x"}))
-    assert pear.billing_portal(open_browser=False) == "https://billing.stripe.com/p/session/x"
+    assert pear.billing_portal() == "https://billing.stripe.com/p/session/x"
     assert pear.session.calls[0]["method"] == "POST" and pear.session.calls[0]["url"].endswith("/v1/account/portal")
 
 
@@ -138,16 +266,18 @@ def test_ratings_on_a_date():
 
 
 GAME = {"game_id": "S2-2026-00001", "date": "2026-03-01", "home": {"team": "A", "score": 3}, "away": {"team": "B"},
+        "expected": {"home": {"xR": 4.1}},
         "teams": {"away": {"side": "away", "R": 1}, "home": {"side": "home", "R": 3}},
-        "batting": {"away": [{"side": "away", "player": "x"}], "home": [{"side": "home", "player": "y"}]},
-        "pitching": {"away": [{"side": "away"}], "home": []}, "plays": [{"seq": 1}, {"seq": 2}]}
+        "batting": {"away": [{"side": "away", "player": "x", "HR": 1}], "home": [{"side": "home", "player": "y"}]},
+        "pitching": {"away": [{"side": "away"}], "home": []}, "plays": [{"seq": 1, "home_wp": 0.5}, {"seq": 2}]}
 
 
-def test_box_score_division_comes_from_the_game_id():
+def test_box_score_game_is_a_nested_dict():
     pear = client(FakeResponse(body=GAME))
     box = pear.box_score("S2-2026-00001")
     assert pear.session.calls[0]["url"] == "http://api.test/v1/softball/d2/box-score/S2-2026-00001"
-    assert box["game"]["home.team"] == "A" and len(box["batting"]) == 2 and len(box["teams"]) == 2
+    assert box["game"]["home"] == {"team": "A", "score": 3} and box["game"]["expected"]["home"]["xr"] == 4.1
+    assert len(box["batting"]) == 2 and "hr" in box["batting"].columns and len(box["teams"]) == 2
     assert set(box["batting"]["game_id"]) == {"S2-2026-00001"} and len(box["plays"]) == 2
     with pytest.raises(ValueError):
         pear.box_score("2026-00001")
@@ -156,12 +286,13 @@ def test_box_score_division_comes_from_the_game_id():
 def test_play_by_play_and_team_season():
     pear = client(FakeResponse(body={k: v for k, v in GAME.items() if k not in ("batting", "pitching", "teams")}))
     plays = pear.play_by_play("B1-2026-00001")
-    assert list(plays["seq"]) == [1, 2] and plays.attrs["home"]["team"] == "A"
+    assert list(plays["seq"]) == [1, 2] and plays.attrs["home"]["team"] == "A" and "home_win_prob" in plays.columns
     pear = client(FakeResponse(body={"team": "LSU", "season": 2026, "count": 2,
                                      "games": [GAME, dict(GAME, game_id="S2-2026-00002")]}))
     season = pear.team_games("LSU", 2026, sport="softball", division="d2")
     assert pear.session.calls[0]["url"] == "http://api.test/v1/softball/d2/team/LSU/games/2026"
     assert len(season["games"]) == 2 and len(season["plays"]) == 4 and season["games"].attrs["season"] == 2026
+    assert {"home_team", "home_score", "away_team", "expected_home_xr"} <= set(season["games"].columns)
     plays = pear.team_play_by_play("LSU")
     assert pear.session.calls[-1]["url"] == "http://api.test/v1/baseball/d1/team/LSU/play-by-play"
     assert set(plays["game_id"]) == {"S2-2026-00001", "S2-2026-00002"} and len(plays.attrs["games"]) == 2
@@ -177,46 +308,178 @@ def test_tier_error_names_the_tier():
         client(FakeResponse(status=403, body={"detail": "not active"})).ratings()
 
 
-def test_parks_coaches_and_daily_ratings_urls():
+def test_lookup_values_become_named_columns():
+    games = {"total": 9, "columns": [{"key": "c0"}, {"key": "c1"}, {"key": "c2"}],
+             "rows": [{"game_id": "B1-2026-1", "home": "NIU", "away": "LSU", "home_R": 8, "away_R": 21, "innings": 12,
+                       "values": [{"home": 8, "away": 21}, 37, 12]}]}
+    pear = client(FakeResponse(body=games))
+    df = pear.lookup(2026, conditions=[{"kind": "team", "field": "R", "op": ">=", "value": 20, "scope": "either"},
+                                       {"kind": "team", "field": "H", "op": ">=", "value": 35, "scope": "total"},
+                                       {"kind": "game", "field": "innings", "op": ">=", "value": 12}])
+    assert df.iloc[0].to_dict() == {"game_id": "B1-2026-1", "home_team": "NIU", "away_team": "LSU", "home_score": 8,
+                                    "away_score": 21, "innings": 12, "r_home": 8, "r_away": 21, "h_total": 37}
+    assert df.attrs == {"total": 9} and pear.session.calls[0]["json"]["season_to"] == 2026
+    players = {"total": 1, "sort": "HR", "columns": [], "rows": [{"player": "x", "home": False,
+                                                                 "stats": {"PA": 6, "HR": 4, "2B": 0}}]}
+    df = client(FakeResponse(body=players)).lookup(2021, 2026, mode="players")
+    assert df.iloc[0].to_dict() == {"player": "x", "home": False, "pa": 6, "hr": 4, "2b": 0}
+
+
+VIEW = {"date": "January 01, 2027", "conferences": [{"teams": [
+    {"team": "LSU", "conference": "SEC", "pcr": 5, "tsr": 6.17, "record": {"wins": 0, "losses": 0},
+     "conf_record": {"wins": 0, "losses": 0}, "projected_record": {"wins": 42, "losses": 12},
+     "projected_conf_record": {"wins": 19, "losses": 11}}]}]}
+SIMULATION = {"generated_date": "2026-12-01", "projected_pcr": {"simulations": 1000, "bubble_pcr": 45, "teams": [
+    {"team": "LSU", "projected_pcr": 4, "pcr_score": 0.9, "conference": "SEC", "rating": 6.05, "field_pct": 94.3,
+     "record": {"wins": 42, "losses": 12}, "avg_record": {"wins": 38.7, "losses": 15.3}, "seed": 1}]},
+    "tournament_outlook": {"last_four_in": ["Duke"], "regionals": []}}
+
+
+def test_projections_joins_the_simulation_on_the_pro_tier():
+    pear = client(Routes({"baseball/d1/conference-view": VIEW, "baseball/d1/season-projection": SIMULATION}))
+    df = pear.projections()
+    assert df.iloc[0].to_dict() == {
+        "team": "LSU", "conference": "SEC", "pcr": 5, "rating": 6.17, "wins": 0, "losses": 0, "conf_wins": 0,
+        "conf_losses": 0, "projected_wins": 42, "projected_losses": 12, "projected_conf_wins": 19,
+        "projected_conf_losses": 11, "projected_pcr": 4, "projected_pcr_score": 0.9, "projected_rating": 6.05,
+        "field_prob": 0.943, "seed": 1, "avg_wins": 38.7, "avg_losses": 15.3}
+    assert df.attrs == {"date": "2027-01-01", "generated_date": "2026-12-01", "simulations": 1000, "bubble_pcr": 45,
+                        "last_four_in": ["Duke"]}
+
+
+def test_projections_below_pro_is_the_free_table_and_asks_once():
+    refused = FakeResponse(403, {"detail": "needs Pro"}, headers={"X-Pear-Required-Tier": "pro"})
+    pear = client(Routes({"baseball/d1/conference-view": VIEW, "baseball/d1/season-projection": refused}))
+    df = pear.projections()
+    assert "projected_wins" in df.columns and "projected_pcr" not in df.columns and df.attrs == {"date": "2027-01-01"}
+    pear.projections()
+    assert pear.session.paths().count("baseball/d1/season-projection") == 1
+
+
+COACHES = {
+    "baseball/d1/coaches": {"count": 3, "coaches": [
+        {"coach_id": "C1", "name": "Jay Johnson", "first_season": 2014, "teams": ["LSU", "Arizona"]},
+        {"coach_id": "C2", "name": "An Assistant", "first_season": 2020, "teams": ["LSU"]},
+        {"coach_id": "C3", "name": "Other", "first_season": 2014, "teams": ["Texas"]}]},
+    "baseball/d1/coach-tenures": {"tenures": [
+        {"coach_id": "C1", "coach": "Jay Johnson", "team": "Arizona", "first_season": 2016, "last_season": 2021,
+         "seasons": 6, "wins": 208, "losses": 114, "best_tsr_rank": 9, "current": False},
+        {"coach_id": "C1", "coach": "Jay Johnson", "team": "LSU", "first_season": 2022, "last_season": 2027,
+         "seasons": 5, "wins": 222, "losses": 97, "best_tsr_rank": 1, "current": True},
+        {"coach_id": "C3", "coach": "Other", "team": "Texas", "first_season": 2010, "first_season_known": False,
+         "last_season": 2016, "seasons": 3, "wins": None, "losses": None, "best_tsr_rank": None, "current": False}]},
+    "baseball/d1/teams": {"teams": ["LSU", "Arizona", "Texas"]},
+}
+
+
+def test_coaches_is_one_row_per_coach_with_the_head_coaching_record():
+    pear = client(Routes(COACHES))
+    df = pear.coaches()
+    assert list(df.columns) == ["coach_id", "coach", "first_season", "teams", "head_seasons", "head_wins",
+                                "head_losses", "best_rating_rank", "head_team", "tenures"]
+    jay, assistant, other = df.to_dict("records")
+    assert (jay["head_seasons"], jay["head_wins"], jay["head_losses"], jay["best_rating_rank"], jay["head_team"]) == (
+        11, 430, 211, 1, "LSU")
+    assert [t["team"] for t in jay["tenures"]] == ["Arizona", "LSU"] and jay["tenures"][1]["best_rating_rank"] == 1
+    assert "coach_id" not in jay["tenures"][0] and "coach" not in jay["tenures"][0]
+    assert (assistant["head_seasons"], assistant["head_wins"], assistant["tenures"]) == (0, 0, [])
+    assert pd.isna(assistant["head_team"]) and pd.isna(other["head_team"])
+    assert other["head_wins"] == 0 and pd.isna(other["best_rating_rank"])
+    assert df.attrs == {"count": 3} and pear.session.paths() == ["baseball/d1/coaches", "baseball/d1/coach-tenures"]
+    lsu = pear.coaches(team="lsu")
+    assert lsu["coach"].tolist() == ["Jay Johnson", "An Assistant"] and lsu.attrs == {"count": 3}
+    with pytest.raises(NotFoundError, match="No team named"):
+        pear.coaches(team="Louisiana State")
+
+
+def test_staffs_and_head_coaches():
+    def staffs(call):
+        rows = [{"team": "LSU", "coach_id": "C1", "name": "Jay Johnson", "title": "Head Coach", "role": "head"}]
+        return {"season": 2026, "staffs": rows if call["params"].get("team") in (None, "LSU") else []}
+
+    pear = client(Routes({
+        "baseball/d1/staffs": staffs, "baseball/d1/teams": {"teams": ["LSU"]},
+        "baseball/d1/head-coaches": {"head_coaches": [{"season": 2026, "team": "LSU", "coach": "Jay Johnson",
+                                                       "W": 30, "L": 28, "tsr_rank": 18}]}}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        staff = pear.staffs(2026, team="lsu")
+        head = pear.head_coaches(2026)
+    assert staff.iloc[0].to_dict() == {"season": 2026, "team": "LSU", "coach_id": "C1", "coach": "Jay Johnson",
+                                       "title": "Head Coach", "role": "head"}
+    assert [c["params"].get("team") for c in pear.session.calls[:3]] == ["lsu", None, "LSU"]
+    assert head.iloc[0].to_dict() == {"season": 2026, "team": "LSU", "coach": "Jay Johnson", "wins": 30,
+                                      "losses": 28, "rating_rank": 18}
+    assert pear.session.calls[-1]["params"] == {"season": 2026}
+
+
+def test_history_is_one_team_or_every_team():
+    pear = client(Routes({"baseball/d2/history": {"team": "Tampa", "history": [{"season": 2026, "rating": 3.1}]},
+                          "baseball/d1/historical-table": {"data": [{"team": "LSU", "season": 2026, "tsr": 6.2}]}}))
+    one = pear.history("Tampa", division="d2")
+    assert one.attrs == {"team": "Tampa"} and pear.session.calls[0]["params"] == {"team": "Tampa"}
+    assert pear.history().iloc[0].to_dict() == {"team": "LSU", "season": 2026, "rating": 6.2}
+
+
+def test_parks_totals_and_daily_ratings_urls():
     import datetime as dt
-    pear = client(FakeResponse(body={"teams": [{"Team": "LSU"}], "parks": [], "coaches": [], "head_coaches": [],
-                                     "staffs": [], "days": [], "date": "2024-04-15", "season": 2024}))
-    pear.park_factors(2025, sport="softball", division="d2")
-    pear.twitter(division="naia")
-    pear.cities()
+    pear = client(FakeResponse(body={"teams": [{"Team": "LSU", "power_rating": 6.0}], "parks": [{"venue": "LSU"}],
+                                     "days": [], "date": "2024-04-15", "season": 2024}))
+    parks = pear.park_factors(2025, sport="softball", division="d2")
     pear.schedule(2026, division="d3")
-    pear.team_stats(2025, sport="softball")
-    pear.coaches()
-    pear.head_coaches(2026, team="LSU")
-    pear.staffs(team="Texas A&M")
+    pear.season_totals(2025, sport="softball")
     df = pear.daily_ratings(dt.date(2024, 4, 15))
     pear.team_daily_ratings("Texas A&M", 2024)
     calls = [(c["url"].removeprefix("http://api.test/v1/"), c["params"]) for c in pear.session.calls]
-    assert calls == [("softball/d2/park-factors", {"season": 2025}), ("baseball/naia/twitter", {}),
-                     ("baseball/d1/cities", {}), ("baseball/d3/schedule", {"season": 2026}),
-                     ("softball/d1/team-stats", {"season": 2025}), ("baseball/d1/coaches", {}),
-                     ("baseball/d1/head-coaches", {"season": 2026, "team": "LSU"}),
-                     ("baseball/d1/staffs", {"team": "Texas A&M"}), ("baseball/d1/daily-ratings/2024-04-15", {}),
+    assert calls == [("softball/d2/park-factors", {"season": 2025}), ("baseball/d3/schedule", {"season": 2026}),
+                     ("softball/d1/team-stats", {"season": 2025}), ("baseball/d1/daily-ratings/2024-04-15", {}),
                      ("baseball/d1/team/Texas%20A%26M/daily-ratings", {"season": 2024})]
-    assert df.loc[0, "Team"] == "LSU" and df.attrs["date"] == "2024-04-15"
-    with pytest.raises(ValueError):
-        pear.twitter(division="d4")
+    assert list(parks.columns) == ["team"] and df.loc[0, "rating"] == 6.0 and df.attrs["date"] == "2024-04-15"
 
 
 def test_more_endpoints_urls():
-    pear = client(FakeResponse(body={"teams": [], "conferences": [], "games": [], "tenures": [], "players": [],
+    pear = client(FakeResponse(body={"teams": [], "conferences": [], "games": [], "players": [{"name": "x"}],
                                      "matrix": []}))
     pear.team_info(sport="softball", division="d3")
     pear.conference_ratings(2025)
-    pear.coach_tenures("C000001")
-    pear.player_search("dawson park", sport="softball")
+    found = pear.player_search("dawson park", sport="softball")
     pear.returning()
-    pear.portal(team="LSU")
-    pear.team_game_log("LSU", 2026)
+    pear.portal()
     pear.run_expectancy(2026, division="d2")
     calls = [(c["url"].removeprefix("http://api.test/v1/"), c["params"]) for c in pear.session.calls]
     assert calls == [("softball/d3/team-info", {}), ("baseball/d1/conference-ratings", {"season": 2025}),
-                     ("baseball/d1/coach-tenures", {"coach_id": "C000001"}),
                      ("softball/players/search", {"q": "dawson park"}), ("baseball/d1/returning", {}),
-                     ("baseball/d1/portal", {"team": "LSU"}), ("baseball/d1/team/LSU/game-log", {"season": 2026}),
-                     ("baseball/d2/run-expectancy", {"season": 2026})]
+                     ("baseball/d1/portal", {}), ("baseball/d2/run-expectancy", {"season": 2026})]
+    assert list(found.columns) == ["player"]
+
+
+LEAVING = {"team_stats", "team", "team_conferences", "conferences", "conference_standings", "records", "pcr_ranks",
+           "twitter", "cities", "coach_tenures", "conference_projections",
+           "season_projection", "historical_table", "lookup_options", "tournament_regionals", "tournament_team",
+           "simulate_bracket", "d2_simulate_cary", "naia_simulate_regional", "naia_simulate_ws", "naia_ws_odds"}
+
+
+def test_methods_leaving_in_2_0_still_work_and_warn():
+    assert {n for n in dir(Pear) if hasattr(getattr(Pear, n), "leaving")} == LEAVING
+    pear = client(FakeResponse(body={"teams": [{"Team": "LSU", "twitter": "x"}], "conferences": ["SEC"]}))
+    with pytest.warns(FutureWarning, match=r"pear\.twitter\(\) will be removed in pearatings 2\.0\.0\. Use the "
+                                           r"twitter column of team_info\(\)"):
+        assert pear.twitter().loc[0, "team"] == "LSU"
+    with pytest.warns(FutureWarning, match="season_totals"):
+        assert pear.team_stats(2025).loc[0, "team"] == "LSU"
+    assert pear.session.calls[-1]["url"].endswith("/v1/baseball/d1/team-stats")
+    with pytest.warns(FutureWarning):
+        assert pear.conferences() == ["SEC"]
+    assert Pear.team_stats.__doc__.startswith("Leaving in 2.0.0. Use season_totals()")
+
+
+def test_methods_that_stay_do_not_warn():
+    pear = client(FakeResponse(body={"teams": [{"Team": "LSU"}], "games": [], "stats": []}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pear.ratings()
+        pear.stats(2026)
+        pear.season_totals(2026)
+        pear.games("2026-04-18")
+        pear.schedule(2026)
+        pear.teams()
