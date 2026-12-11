@@ -5,7 +5,7 @@ import warnings
 import pandas as pd
 import pytest
 
-from pearatings import AuthenticationError, NotFoundError, Pear, RateLimitError, TierError
+from pearatings import APIError, AuthenticationError, NotFoundError, Pear, PearError, RateLimitError, TierError
 from pearatings.client import _name
 
 
@@ -298,6 +298,48 @@ def test_play_by_play_and_team_season():
     assert set(plays["game_id"]) == {"S2-2026-00001", "S2-2026-00002"} and len(plays.attrs["games"]) == 2
 
 
+def test_box_score_lineups_roles_and_fielders():
+    game = dict(GAME, pitching={"away": [{"side": "away", "player": "p", "role": "starter"}], "home": []},
+                lineups={"away": {"pitcher": {"player_id": "P1", "player": "p"},
+                                  "batters": [{"slot": 1, "player_id": "P2", "player": "b", "pos": "SS"}]},
+                         "home": {"pitcher": None, "batters": []}},
+                plays=[{"seq": 1, "fielders": [{"pos": "SS", "player_id": "P9", "player": "s"},
+                                               {"pos": "1B", "player_id": "P8", "player": "f"}]}])
+    box = client(FakeResponse(body=game)).box_score("B1-2026-00001")
+    assert "lineups" not in box["game"] and box["pitching"]["role"].tolist() == ["starter"]
+    assert box["lineups"].iloc[0].to_dict() == {"side": "away", "slot": 1, "player_id": "P2", "player": "b",
+                                                "pos": "SS", "game_id": "S2-2026-00001"}
+    touches = box["plays"].explode("fielders")
+    assert [f["pos"] for f in touches["fielders"]] == ["SS", "1B"]
+
+
+def test_team_pitching_usage_lineups_and_fielding():
+    base = "baseball/d1/team/LSU/"
+    pear = client(Routes({
+        base + "pitching-usage/2026": {"team": "LSU", "season": 2026, "games": [{"game_id": "g1", "pitches": 140}],
+                                       "pitchers": [{"player_id": "P1", "player": "a", "g": 2, "gs": 1, "outings": [
+                                           {"game_id": "g1", "role": "starter", "pitches": 90},
+                                           {"game_id": "g2", "role": "closer", "pitches": 15}]}]},
+        base + "lineups": {"team": "LSU", "season": 2026, "pitchers": [{"player_id": "P1", "player": "a", "gs": 1}],
+                           "games": [{"game_id": "g1", "date": "2026-02-13", "opponent": "X",
+                                      "pitcher": {"player_id": "P1", "player": "a"},
+                                      "batters": [{"slot": 1, "player_id": "P2", "player": "b", "pos": "SS"}]}],
+                           "batters": [{"player_id": "P2", "player": "b", "gs": 1, "positions": {"SS": 1, "C": 0},
+                                        "slots": {"1": 1}}]},
+        base + "fielding": {"team": "LSU", "season": 2026, "count": 1,
+                            "fielding": [{"player_id": "P2", "pos": "SS", "g": 1, "po": 2}]},
+    }))
+    usage = pear.team_pitching_usage("LSU", 2026)
+    assert usage["outings"][["player_id", "role"]].values.tolist() == [["P1", "starter"], ["P1", "closer"]]
+    assert "outings" not in usage["pitchers"].columns and usage["games"].attrs == {"team": "LSU", "season": 2026}
+    starts = pear.team_lineups("LSU")
+    assert starts["games"].iloc[0][["pitcher_id", "pitcher"]].tolist() == ["P1", "a"]
+    assert starts["lineups"].iloc[0]["pos"] == "SS" and starts["lineups"].iloc[0]["opponent"] == "X"
+    assert list(starts["batters"].columns) == ["player_id", "player", "gs", "pos_c", "pos_ss", "slot_1"]
+    fielding = pear.team_fielding("LSU")
+    assert fielding.iloc[0]["po"] == 2 and fielding.attrs["season"] == 2026
+
+
 def test_tier_error_names_the_tier():
     resp = FakeResponse(status=403, body={"detail": "This endpoint needs the Pro tier or higher; this key is on Free."})
     resp.headers = {"X-Pear-Required-Tier": "pro"}
@@ -453,24 +495,25 @@ def test_more_endpoints_urls():
     assert list(found.columns) == ["player"]
 
 
-LEAVING = {"team_stats", "team", "team_conferences", "conferences", "conference_standings", "records", "pcr_ranks",
+REMOVED = {"team_stats", "team", "team_conferences", "conferences", "conference_standings", "records", "pcr_ranks",
            "twitter", "cities", "coach_tenures", "conference_projections",
            "season_projection", "historical_table", "lookup_options", "tournament_regionals", "tournament_team",
            "simulate_bracket", "d2_simulate_cary", "naia_simulate_regional", "naia_simulate_ws", "naia_ws_odds"}
 
 
-def test_methods_leaving_in_2_0_still_work_and_warn():
-    assert {n for n in dir(Pear) if hasattr(getattr(Pear, n), "leaving")} == LEAVING
-    pear = client(FakeResponse(body={"teams": [{"Team": "LSU", "twitter": "x"}], "conferences": ["SEC"]}))
-    with pytest.warns(FutureWarning, match=r"pear\.twitter\(\) will be removed in pearatings 2\.0\.0\. Use the "
-                                           r"twitter column of team_info\(\)"):
-        assert pear.twitter().loc[0, "team"] == "LSU"
-    with pytest.warns(FutureWarning, match="season_totals"):
-        assert pear.team_stats(2025).loc[0, "team"] == "LSU"
-    assert pear.session.calls[-1]["url"].endswith("/v1/baseball/d1/team-stats")
-    with pytest.warns(FutureWarning):
-        assert pear.conferences() == ["SEC"]
-    assert Pear.team_stats.__doc__.startswith("Leaving in 2.0.0. Use season_totals()")
+def test_methods_removed_in_1_3_say_what_to_use_instead():
+    from pearatings.client import _REMOVED
+    assert set(_REMOVED) == REMOVED and not REMOVED & set(dir(Pear))
+    pear = client(FakeResponse(body={"teams": [{"Team": "LSU", "twitter": "x"}]}))
+    with pytest.raises(AttributeError, match=r"pear\.twitter\(\) was removed in pearatings 1\.3\.0\. Use the twitter "
+                                             r"column of team_info\(\)"):
+        pear.twitter()
+    with pytest.raises(AttributeError, match="season_totals"):
+        pear.team_stats(2025)
+    with pytest.raises(AttributeError, match="'Pear' object has no attribute 'nothing'"):
+        pear.nothing
+    assert not hasattr(pear, "simulate_bracket") and pear.session.calls == []
+    assert pear.team_info().loc[0, "twitter"] == "x"
 
 
 def test_methods_that_stay_do_not_warn():
@@ -483,3 +526,141 @@ def test_methods_that_stay_do_not_warn():
         pear.games("2026-04-18")
         pear.schedule(2026)
         pear.teams()
+
+
+def test_a_call_that_never_reached_the_api_is_sent_again(monkeypatch):
+    import requests
+    slept = []
+    monkeypatch.setattr("pearatings.client.time.sleep", slept.append)
+    gateway = FakeResponse(502, None)
+    gateway.text = "<html>Bad Gateway</html>"
+    answers = [requests.ConnectionError("refused"), gateway, FakeResponse(body={"teams": [{"Team": "LSU"}]})]
+
+    class Flaky(FakeSession):
+        def request(self, *a, **k):
+            super().request(*a, **k)
+            answer = answers[len(self.calls) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    pear = client(Flaky(None))
+    assert pear.ratings().loc[0, "team"] == "LSU" and slept == [1.0, 3.0] and len(pear.session.calls) == 3
+
+    answers[:] = [requests.ConnectionError("refused")] * 3
+    with pytest.raises(PearError, match="Could not reach"):
+        client(Flaky(None)).ratings()
+    answers[:] = [requests.ReadTimeout("slow")]
+    with pytest.raises(PearError):
+        client(Flaky(None)).ratings()
+    with pytest.raises(PearError):
+        client(Flaky(None), retries=0).ratings()
+
+
+def test_the_api_s_own_errors_are_not_retried(monkeypatch):
+    monkeypatch.setattr("pearatings.client.time.sleep", lambda s: pytest.fail("slept"))
+    pear = client(FakeResponse(503, {"detail": "No games yet this season"}))
+    with pytest.raises(APIError, match="No games yet"):
+        pear.ratings()
+    assert len(pear.session.calls) == 1
+
+
+def test_usage_comes_from_the_response_headers():
+    pear = client(FakeResponse(body={"teams": []}, headers={
+        "X-RateLimit-Limit-Month": "25000", "X-RateLimit-Remaining-Month": "24990",
+        "X-RateLimit-Limit-Minute": "120", "X-RateLimit-Remaining-Minute": "119"}))
+    assert pear.calls_left is None and pear.usage == {}
+    pear.ratings()
+    assert pear.calls_left == 24990
+    assert pear.usage == {"minute_limit": 120, "minute_left": 119, "month_limit": 25000, "month_left": 24990}
+    pear.session.response = FakeResponse(body={"teams": []})
+    pear.ratings()
+    assert pear.calls_left == 24990
+
+
+def test_a_list_of_seasons_is_one_call_a_season():
+    def stats(call):
+        season = call["params"]["season"]
+        return {"season": season, "stats": [{"Team": "LSU", "Rating": season - 2020}], "date": "x"}
+
+    def box(season):
+        return {"team": "LSU", "season": season, "count": 1, "games": [dict(GAME, game_id=f"S2-{season}-00001")]}
+
+    routes = Routes({"baseball/d1/stats": stats, "baseball/d1/teams": {"teams": ["LSU"]},
+                     "baseball/d1/team/LSU/box-scores/2025": box(2025), "baseball/d1/team/LSU/box-scores/2026": box(2026)})
+    pear = client(routes)
+    df = pear.stats(range(2024, 2027))
+    assert list(df["season"]) == [2024, 2025, 2026] and list(df["rating"]) == [4, 5, 6]
+    assert df.attrs == {"date": "x", "seasons": [2024, 2025, 2026]} and len(routes.calls) == 3
+    assert pear.stats(2026).attrs["season"] == 2026 and "season" not in pear.stats(2026).columns
+
+    tables = pear.team_box_scores("LSU", [2025, 2026])
+    assert list(tables["games"]["season"]) == [2025, 2026] and tables["games"].attrs["seasons"] == [2025, 2026]
+    assert list(tables["batting"]["game_id"]) == ["S2-2025-00001"] * 2 + ["S2-2026-00001"] * 2
+    with pytest.raises(ValueError):
+        pear.stats([])
+    assert "`season` also takes a list" in Pear.stats.__doc__ and "`season` also takes" not in Pear.ratings.__doc__
+
+
+def test_a_season_file_is_read_as_the_game_tables_are():
+    plays = (b'game_id,date,seq,text,home_wp,hitter_id,balls,fielders\n'
+             b'B1-2026-00001,2026-02-13,1,"Smith grounded out to ss (1-0 B).",0.48,P00000001,1,'
+             b'"[{""pos"":""SS"",""player_id"":""P00000002"",""player"":""Jo Lee""}]"\n'
+             b'B1-2026-00001,2026-02-13,2,"Lee to p for Day.",0.48,,,[]\n')
+    pitching = b"game_id,date,side,player_id,player,IP,role\nB1-2026-00001,2026-02-13,home,P00000003,A B,6.0,starter\n"
+    routes = Routes({"baseball/d1/season/2026/plays": FakeResponse(content=plays),
+                     "baseball/d1/season/2026/pitching": FakeResponse(content=pitching)})
+    pear = client(routes)
+    df = pear.season_play_by_play(2026)
+    assert list(df.columns) == ["game_id", "date", "seq", "text", "home_win_prob", "hitter_id", "balls", "fielders"]
+    assert df.loc[0, "fielders"] == [{"pos": "SS", "player_id": "P00000002", "player": "Jo Lee"}]
+    assert df.loc[1, "fielders"] == [] and df.attrs == {"season": 2026}
+    tables = pear.season_box_scores(2026, tables="pitching")
+    assert list(tables) == ["pitching"] and tables["pitching"].loc[0, "role"] == "starter"
+    assert tables["pitching"].loc[0, "player_id"] == "P00000003" and len(routes.calls) == 2
+    with pytest.raises(ValueError, match="season_play_by_play"):
+        pear.season_box_scores(2026, tables=["plays"])
+
+
+def test_find_game_and_find_player():
+    day = {"date": "2026-04-18", "count": 2, "games": [
+        {"home_team": "LSU", "away_team": "Florida", "game_id": "B1-2026-05001", "Location": "Home"},
+        {"home_team": "LSU", "away_team": "Florida", "game_id": "B1-2026-05002", "Location": "Home"}]}
+    one = {"date": "2026-04-19", "count": 1, "games": [day["games"][0]]}
+    players = [{"player_id": "P00000001", "name": "Dawson Park", "last_team": "LSU", "last_season": 2026},
+               {"player_id": "P00000002", "name": "Dawson Parker", "last_team": "Rice", "last_season": 2024}]
+    roster = {"team": "LSU", "season": 2026, "players": [{"player_id": "P00000009", "player": "Jake Brown"},
+                                                         {"player_id": "P00000001", "player": "Dawson Park"}]}
+
+    def games(call):
+        return {"2026-04-18": day, "2026-04-19": one}.get(call["params"]["date"], {"date": "2026-04-21", "games": []})
+
+    routes = Routes({"baseball/d1/games": games, "baseball/d1/teams": {"teams": ["LSU"]},
+                     "baseball/players/search": lambda call: {"players": [p for p in players if call["params"]["q"].lower() in p["name"].lower()], "total": 2},
+                     "baseball/d1/roster": roster})
+    pear = client(routes)
+    assert pear.find_game("LSU", "2026-04-19") == "B1-2026-05001"
+    assert routes.calls[-1]["params"] == {"date": "2026-04-19", "team": "LSU", "season": 2026}
+    assert pear.find_game("LSU", "2026-04-18", game=2) == "B1-2026-05002"
+    with pytest.raises(ValueError, match="B1-2026-05001, B1-2026-05002"):
+        pear.find_game("LSU", "2026-04-18")
+    with pytest.raises(NotFoundError, match="No game"):
+        pear.find_game("LSU", "2026-04-20")
+
+    assert pear.find_player("dawson park") == "P00000001"
+    with pytest.raises(ValueError, match="2 players match"):
+        pear.find_player("dawson")
+    assert pear.find_player("brown", team="LSU", season=2026) == "P00000009"
+    with pytest.raises(NotFoundError):
+        pear.find_player("nobody", team="LSU", season=2026)
+
+
+def test_columns_says_what_a_column_means():
+    pear = client(FakeResponse(body={"teams": [{"Team": "LSU", "Rating": 5.1, "adjo_rank": 3, "made_up": 1}]}))
+    described = pear.columns(pear.ratings())
+    assert list(described["column"]) == ["team", "rating", "adjo_rank", "made_up"] and len(pear.session.calls) == 1
+    assert "Team Strength Rating" in described.loc[1, "meaning"] and described.loc[3, "meaning"] == ""
+    assert described.loc[2, "meaning"].startswith("Rank in the division (1 is best) of `adjo`")
+    assert {"pli", "p_gmli"} <= set(Pear.columns("leverage")["column"])
+    assert Pear.columns("d_obp").loc[0, "meaning"].startswith("Allowed by the team's pitching and defense")
+    assert len(Pear.columns()) > 300 and (Pear.columns()["meaning"].str.len() > 3).all()

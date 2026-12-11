@@ -21,13 +21,13 @@ Pick a tier at **https://api.pearatings.com/billing**. Your key is shown once: c
 |---|---|---|---|---|
 | Free | $0 | 1,000 | 10 | Current ratings, preseason ratings and PEAR team numbers for every season (rating, PCR, RQI, SOS, AdjO / AdjD, ...); teams and team info (conference, colors, city, X account, logos); games and PEAR's lines for any date, a whole season's games in one call, matchups, team schedules; team season totals (D1 baseball from 2008); projected records and conference strength; team and tournament history |
 | Plus | $4.99/month | 10,000 | 60 | Everything in Free, plus ratings on any day of the current season; player leaderboards, rosters, player pages, player search; the projected tournament field; D1 baseball coaches with records and tenures; D1 returning production and transfers; park factors |
-| Pro | $9.99/month | 25,000 | 120 | Everything in Plus, plus box scores and play-by-play (single games or a team's whole season, with in-game win probability and postgame win expectancy); starter, reliever, weekend and midweek staff values; team game logs (xR, win expectancy, Excitement); run expectancy tables; Lookup; the season simulation in `projections()`, rest-of-season win simulations, conference tournament odds |
+| Pro | $9.99/month | 25,000 | 120 | Everything in Plus, plus box scores and play-by-play (single games, a team's whole season or a division's, with in-game win probability, postgame win expectancy, pitcher roles, starting lineups, and each play's event, count and fielders); team pitching usage, lineups and fielding by position; starter, reliever, weekend and midweek staff values; team game logs (xR, win expectancy, Excitement); run expectancy tables; Lookup; the season simulation in `projections()`, rest-of-season win simulations, conference tournament odds |
 | Max | $19.99/month | 75,000 | 120 | Everything in Pro, plus D1 baseball ratings day by day for every finished season since 2016 (rating, RQI, SOS, RemSOS, PCR) |
 
 Each method's `help()` names its tier when it needs more than Free. Calling one on a lower tier raises `TierError`.
 
-Every request is one call. A team's whole season of box scores or play-by-play is one call; `players()` is one
-call for the top 200, and `coaches()` is two. Calls reset on the 1st (UTC). `pear.account()` shows your tier and
+Every request is one call. A team's whole season of box scores or play-by-play is one call, and so is a
+division's whole season of plays; `players()` is one call for the top 200, and `coaches()` is two. Calls reset on the 1st (UTC). `pear.account()` shows your tier and
 calls used this month; `pear.billing_portal()` returns a link to change tier or cancel.
 
 ## Set your key
@@ -125,20 +125,32 @@ Every column is lowercase with underscores, and the same thing has the same name
 - **Rate limits.** When a call passes your tier's per-minute limit, the client waits for the minute to reset
   (60 seconds at most) and sends it again, so a loop over teams just runs. The monthly limit is never waited on.
   `Pear(wait=False)` raises `RateLimitError` instead.
+- **Retries.** A call that never reached the API (a dropped connection, or a 502 / 503 / 504 from the server in
+  front of it while the API restarts) is sent again after 1 second, then 3. An error the API itself returns is
+  never retried. `Pear(retries=0)` turns this off.
+- **Calls left.** `pear.calls_left` is what your key has left this month as of your last call, and `pear.usage`
+  adds the per-minute numbers. Reading them is not a call (`pear.account()` is one).
+- **Several seasons at once.** Any `season` argument also takes a list or a range:
+  `pear.stats(range(2021, 2027))` makes one call per season and stacks them with a `season` column.
+- **Ids.** `pear.find_game("LSU", "2026-04-18")` returns the game id and
+  `pear.find_player("Jared Jones", team="LSU")` the player id, one call each.
+- **What a column means.** `pear.columns(df)` lists every column of a table you fetched with its meaning,
+  `pear.columns("leverage")` searches the dictionary, and `pear.columns()` is all of it. No call.
 
 ## Methods
 
 | Area | Methods |
 |---|---|
-| Your account | `account`, `billing_portal` |
+| Your account | `account`, `billing_portal`, `calls_left`, `usage` |
 | Teams and ratings | `ratings`, `preseason`, `stats`, `season_totals`, `teams`, `team_info`, `conference_ratings`, `combined_ratings`, `park_factors`, `logo`, `conference_logo` |
 | Projections | `games`, `schedule`, `matchup`, `team_schedule`, `team_game_log`, `projections`, `simulate_wins` |
 | Players | `players`, `roster`, `player`, `player_search`, `returning`, `portal` |
-| Box scores and play-by-play | `box_score`, `play_by_play`, `game`, `team_box_scores`, `team_play_by_play`, `team_games`, `run_expectancy` |
+| Box scores and play-by-play | `box_score`, `play_by_play`, `game`, `team_box_scores`, `team_play_by_play`, `team_games`, `season_box_scores`, `season_play_by_play`, `team_pitching_usage`, `team_lineups`, `team_fielding`, `run_expectancy` |
 | History | `history`, `tournament_history`, `daily_ratings`, `team_daily_ratings` |
 | Coaches (D1 baseball) | `coaches`, `head_coaches`, `staffs` |
 | Lookup | `lookup_fields`, `lookup` |
 | Tournaments | `tournament_outlook`, `conference_tournament_probs` |
+| Finding things | `find_game`, `find_player`, `columns` |
 | Any endpoint | `get`, `post` |
 
 ## Lookup
@@ -164,6 +176,55 @@ All errors subclass `pearatings.PearError` and carry `.status_code`:
 `InvalidRequestError` (bad parameters), `RateLimitError` (over your tier's limit; `.retry_after` says how many
 seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` names it: `"plus"`, `"pro"` or
 `"max"`), `APIError` (anything else, e.g. data not available out of season).
+
+## New in 1.3.0
+
+- Box scores: each pitcher's `role` (`starter`, `first_relief`, `middle_relief`, `closer`) in `pitching`, and a
+  `lineups` table, each side's starting nine (the starting pitcher is the `pitching` row whose role is `"starter"`).
+- Play-by-play: `fielders` on every play, the fielders it names with the player at that position then
+  (`plays.explode("fielders")` gives one row per fielder).
+- `team_pitching_usage`, `team_lineups` and `team_fielding`: a team's season of pitcher usage (every outing and
+  its role), starting lineups, and fielding by position. All Pro tier, like box scores.
+
+```python
+usage = pear.team_pitching_usage("LSU", 2026)
+usage["pitchers"][["player", "gs", "first_relief", "middle_relief", "closer"]]
+pear.team_lineups("LSU", 2026)["lineups"]          # every game's starting nine
+pear.team_fielding("LSU", 2026)                    # innings, touches, PO / A / E by position
+```
+
+**Every play says what happened.** `event` (1B, K, BB, OUT, SB, ...), the count the last pitch was thrown on
+(`balls`, `strikes`), the pitches (`pitch_sequence`, `pitches`) and the kind of contact (`contact`: ground, fly,
+line, pop, bunt), so there is no play text to parse:
+
+```python
+plays = pear.team_play_by_play("LSU", 2026)
+pa = plays[plays["hitter_id"].notna() & plays["event"].notna()]
+pa.groupby(["balls", "strikes"])["event"].agg(pa="size", k=lambda e: (e == "K").mean())   # by count
+pa[pa["contact"].notna()].groupby("pitcher")["contact"].value_counts(normalize=True)      # ground / fly mix
+```
+`pear.columns(plays)` explains every column. The count and pitches are blank where the play
+text prints none: a count is on about 90% of D1 baseball 2026 plate appearances, 70 to 80% in the other
+divisions' 2026 and in D1 baseball back to 2017, about 40% in D2 and 10 to 20% in D3 before 2026.
+
+**A whole season in one call.** `season_box_scores(2026)` returns every batting line, pitching line, team line
+and starting lineup of a division's season (one call per table), and `season_play_by_play(2026)` every play
+(one call; a D1 season is 850,000 plays, a 32 MB download):
+
+```python
+box = pear.season_box_scores(2026)                 # batting, pitching, teams, lineups
+box["pitching"].groupby("role")["ip"].count()
+plays = pear.season_play_by_play(2026, division="d3")
+```
+The season files are refreshed when the data updates, so a game finished today arrives with the next update;
+`team_box_scores()` and `box_score()` have it at once.
+
+**Removed.** The 21 methods that 1.2.0 marked as leaving (`team_stats()`, `twitter()`, `simulate_bracket()`, ...)
+are gone, and so are the REST endpoints that only they called (`pear.get("baseball/d1/twitter")` is a 404 now).
+The table at the end of "Upgrading to 1.2.0" lists each with what to use instead.
+
+**Fewer steps.** Retries, `pear.calls_left`, lists of seasons, `find_game()`, `find_player()` and
+`pear.columns()`: see Conveniences above. Worked examples are in [`examples/`](https://github.com/pearatings/pear-api/tree/main/examples).
 
 ## Upgrading to 1.2.0
 
@@ -212,9 +273,10 @@ seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` 
 
 **New.** `projections()`, `season_totals()`, `history()` with no team, `Pear(wait=...)`, team name correction.
 
-**Leaving in 2.0.0.** These still work in 1.2.0 and warn when called.
+**Removed in 1.3.0.** 1.2.0 marked these as leaving and warned when they were called; 1.3.0 removes them. Calling
+one raises an `AttributeError` that says what to use instead.
 
-| Leaving | Use instead |
+| Removed | Use instead |
 |---|---|
 | `team_stats()` | `season_totals()` |
 | `conference_projections()`, `season_projection()` | `projections()` |
@@ -227,7 +289,7 @@ seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` 
 | `twitter()`, `cities()` | `team_info()` |
 | `lookup_options()` | `lookup_fields()` |
 | `tournament_team()`, `tournament_regionals()` | `tournament_outlook()`, `schedule()` |
-| `simulate_bracket()`, `d2_simulate_cary()`, `naia_simulate_regional()`, `naia_simulate_ws()`, `naia_ws_odds()` | no replacement: bracket simulations are leaving the client |
+| `simulate_bracket()`, `d2_simulate_cary()`, `naia_simulate_regional()`, `naia_simulate_ws()`, `naia_ws_odds()` | no replacement: bracket simulations are no longer in the client |
 
 ## Help
 

@@ -1,0 +1,525 @@
+"""What each column of the client's tables means: `Pear.columns()` reads this file. No API call.
+
+COLUMNS has one entry per name. Names built by a rule (`x_rank`, `d_x`, `home_x`, `batting_x`, `pos_ss`, `slot_3`,
+...) are worked out from the entry of the name they are built on (describe / meaning).
+"""
+import re
+from typing import Iterable, Optional, Union
+
+import pandas as pd
+
+COLUMNS = {
+    # who and when
+    "team": "Team name, spelled as pear.teams() lists it.",
+    "conference": "The team's conference.",
+    "season": "Season, the year it is played in.",
+    "division": "Division: d1, d2, d3 or naia.",
+    "date": "Date, YYYY-MM-DD.",
+    "time": "Start time as the school lists it, when it does.",
+    "game_id": "PEAR game id (\"B1-2026-08361\": sport letter, division number, season, number). Pass it to "
+               "box_score(), play_by_play() or game(). NAIA games have none.",
+    "player_id": "PEAR player id (\"P00012345\"), the same in every season and on every team. Pass it to player().",
+    "player": "The player's name.",
+    "first_name": "First name.",
+    "last_name": "Last name.",
+    "coach_id": "PEAR coach id, the same in every season.",
+    "coach": "The coach's name.",
+    "opponent": "The opponent.",
+    "location": "Where the team played: home, away or neutral.",
+    "neutral": "True for a neutral site.",
+    "site": "Where the team played: \"\" at home, \"@\" away, \"N\" neutral.",
+    "side": "Which team the row belongs to: home or away.",
+    "home_team": "The home team (at a neutral site, the team listed as home).",
+    "away_team": "The away team.",
+    "home": "True when the player's team was the home team (player tables); the home team's line (a box score's "
+            "`game`).",
+    "away": "The away team's line (a box score's `game`).",
+    "conference_game": "True when the two teams are in the same conference and the game counts in its standings.",
+    "color": "The team's main color, hex.",
+    "alt_color": "The team's second color, hex.",
+    "city": "The school's city.",
+    "state": "The school's state.",
+    "twitter": "The team's X account.",
+    "logo": "The path of the team's logo; pear.logo(team) returns the image.",
+
+    # ratings and resume
+    "rating": "Team Strength Rating (TSR), in runs. The division's average team is 0, and the gap between two "
+              "teams' ratings is the expected margin on a neutral field.",
+    "rating_rank": "Rank by rating in the division (1 is best).",
+    "calibrated_rating": "The rating on D1's scale, so teams of different divisions can be compared.",
+    "pcr": "PEAR's Composite Ranking: the rank of the team's resume (1 is best), from who it played and who it "
+           "beat. The number for tournament bids and host sites.",
+    "pcr_score": "The score PCR ranks: 40% Win/Loss and 60% Resume Quality (higher is better).",
+    "rqi": "Rank by Resume Quality (1 is best). In history() without a team it is the Resume Quality value.",
+    "resume_quality": "Resume Quality: the team's wins and losses against what a bubble team would be expected to "
+                      "do against the same schedule. A win adds, a loss subtracts, by more the better the opponent "
+                      "and the harder the site.",
+    "colley": "The Win/Loss rating: every win and loss, weighed by the opponents' records and their opponents' "
+              "behind them. Margins and the rating play no part.",
+    "record": "Wins-losses.",
+    "wins": "Wins.",
+    "losses": "Losses.",
+    "conf_wins": "Conference wins.",
+    "conf_losses": "Conference losses.",
+    "sos": "Strength of schedule rank (1 is the hardest). In history() without a team it is the value "
+           "`avg_expected_wins`.",
+    "avg_expected_wins": "The share of its games an average team would be expected to win against this schedule: "
+                         "lower is harder. `sos` ranks it.",
+    "ncsos": "Non-conference strength of schedule rank (1 is the hardest).",
+    "nc_expected_wins": "The share of the non-conference games an average team would be expected to win; `ncsos` "
+                        "ranks it.",
+    "remsos": "Strength of the remaining schedule, as a rank (1 is the hardest).",
+    "rem_avg_expected_wins": "The share of the remaining games an average team would be expected to win; `remsos` "
+                             "ranks it.",
+    "sor": "Strength of record rank: wins above what an average team would be expected to have against the same "
+           "schedule (1 is best).",
+    "wins_above_bubble": "Wins above what a bubble team would be expected to have against the same schedule (WAB).",
+    "wab": "Wins above bubble: wins above what a bubble team would be expected to have against the same schedule.",
+    "q1": "Record in Quadrant 1 games (the toughest: by the opponent's PCR rank and the site).",
+    "q2": "Record in Quadrant 2 games.",
+    "q3": "Record in Quadrant 3 games.",
+    "q4": "Record in Quadrant 4 games (the easiest).",
+    "rpi": "RPI rank (the NCAA's formula; PEAR uses it in no rating).",
+    "wpoe_pct": "Winning percentage above what the team's rating expected against its schedule.",
+    "adjo": "Adjusted offense: the runs per game (9 innings; 7 in softball) the offense scores against an average "
+            "team of the division at a neutral park, adjusted for the opponents faced. Higher is better.",
+    "adjd": "Adjusted defense: the runs per game the pitching and defense allow against an average team of the "
+            "division at a neutral park, adjusted for the opponents faced. Lower is better.",
+    "oppadjo": "The average AdjO of the opponents the team has played.",
+    "oppadjd": "The average AdjD of the opponents the team has played.",
+    "rank": "The row's place in its table's order (players(): by the sort you asked for; conference_ratings(): by "
+            "strength; preseason(): by rating).",
+
+    # games and projections
+    "line": "PEAR's line as text, favorite first: \"LSU -1.20\".",
+    "spread": "PEAR's line as a number: the runs the home team is favored by (negative when the away team is).",
+    "gqi": "Game quality, 1 to 10: higher for two good teams expected to play a close game.",
+    "home_win_prob": "The home team's chance to win, 0 to 1. Before a game it is the pregame chance; on a play it "
+                     "is the chance after that play.",
+    "away_win_prob": "The away team's pregame chance to win, 0 to 1.",
+    "team_win_prob": "This team's pregame chance to win, 0 to 1.",
+    "win_prob": "This team's pregame chance to win, 0 to 1.",
+    "score": "The final score as text, once played.",
+    "result": "The result from this team's side: W or L (team_schedule(): with the score).",
+    "team_score": "Runs this team scored.",
+    "opp_score": "Runs the opponent scored.",
+    "home_score": "The home team's runs. On a play: the home team's runs after it.",
+    "away_score": "The away team's runs. On a play: the away team's runs after it.",
+    "innings": "Innings played (a team's line: its runs inning by inning; a fielder: innings at the position, 20.2 "
+               "is 20 innings and two outs).",
+    "hits": "Hits.",
+    "errors": "Errors.",
+    "proj_runs": "The runs PEAR projected this team to score.",
+    "proj_opp_runs": "The runs PEAR projected the opponent to score.",
+    "team_pcr": "This team's PCR.",
+    "opponent_pcr": "The opponent's PCR.",
+    "opponent_rating_rank": "The opponent's rating rank.",
+    "xr": "Expected runs: what the team's plate appearances and baserunning in the game are worth on average, "
+          "whatever order they came in and however its balls in play fell.",
+    "opp_xr": "The opponent's expected runs in the game.",
+    "win_exp": "Postgame win expectancy, 0 to 1: how often the team would win a game with the plate appearances "
+               "both teams had.",
+    "excitement": "Excitement Index: every play's change in win probability added up, whichever way it went.",
+    "game_control": "Game Control: the team's average win probability over a game (0 to 1; 0.5 is a coin flip all "
+                    "game), or the average of that over its season.",
+    "control_plus": "Control+: Game Control minus what an average team would have had in the same games, in "
+                    "percentage points.",
+    "projected_wins": "Projected end-of-season wins.",
+    "projected_losses": "Projected end-of-season losses.",
+    "projected_conf_wins": "Projected end-of-season conference wins.",
+    "projected_conf_losses": "Projected end-of-season conference losses.",
+    "projected_pcr": "Projected end-of-season PCR.",
+    "projected_pcr_score": "Projected end-of-season PCR score.",
+    "projected_rating": "The rating at the end of the simulated season.",
+    "projected_resume_quality": "Resume Quality at the end of the simulated season.",
+    "projected_sos": "Strength of schedule rank at the end of the simulated season.",
+    "avg_wins": "Average wins over every simulated season.",
+    "avg_losses": "Average losses over every simulated season.",
+    "avg_conf_wins": "Average conference wins over every simulated season.",
+    "avg_conf_losses": "Average conference losses over every simulated season.",
+    "in_tournament": "True when the projection has the team in the national tournament field.",
+    "field_prob": "The share of simulated seasons in which the team makes the tournament field, 0 to 1.",
+    "seed": "The team's projected seed in its regional.",
+    "is_host": "True when the team is projected to host a regional.",
+    "regional": "The projected regional the team is placed in.",
+    "regional_number": "The regional's number in the bracket.",
+    "host": "The regional's host team.",
+    "seed_1": "The regional's 1 seed.",
+    "seed_2": "The regional's 2 seed.",
+    "seed_3": "The regional's 3 seed.",
+    "seed_4": "The regional's 4 seed.",
+    "champion": "The national champion.",
+    "runner_up": "The national runner-up.",
+    "teams": "How many teams (conference_ratings(), tournament_history()); the teams a coach has been at "
+             "(coaches()).",
+    "mop": "The tournament's Most Outstanding Player.",
+    "avg_rating": "The conference's average rating.",
+    "median_rating": "The conference's median rating.",
+    "best_team": "The conference's highest-rated team.",
+    "best_team_rating": "That team's rating.",
+    "best_pcr": "The best PCR in the conference.",
+    "park": "Park factor: the runs per plate appearance the home park adds (positive) or takes away against a "
+            "neutral park, with the quality of the teams that played there taken out.",
+
+    # killshots, staff, lineups, team factors
+    "killshots": "Killshots: innings in which the team scored two or more runs and its opponent did not score.",
+    "conceded": "Killshots the team's opponents had against it.",
+    "kshot_ratio": "Killshots divided by killshots conceded.",
+    "killshotpg": "Killshots per game.",
+    "concededpg": "Killshots conceded per game.",
+    "killshotwinpercent": "The winning percentage the team's killshot scoring for and against points to, 0 to 1.",
+    "sp": "Starters: the runs per game the starting pitchers saved above an average team's starters, against an "
+          "average opponent at a neutral park (strikeouts, walks, hit batters and home runs only). D1 baseball.",
+    "rp": "Relievers: the same for the bullpen.",
+    "wknd": "The same for the whole staff in weekend games.",
+    "mid": "The same for the whole staff in midweek games.",
+    "continuity": "Lineup continuity: the share of batting slots filled by the same hitter as in the team's "
+                  "previous game.",
+    "same_nine": "The share of the previous game's starting nine who start again.",
+    "same_spot": "Of the hitters who start both games, the share batting in the same slot.",
+    "ret_starts": "The share of last season's lineup starts that are back on this season's roster.",
+    "ret_regulars": "How many of last season's nine most-started hitters are back.",
+    "lineup_games": "The games the lineup numbers are measured on.",
+    "obp": "On-base percentage: (H + BB + HBP) / PA.",
+    "iso": "Isolated power: (TB - H) / AB.",
+    "k_pct": "Strikeouts per plate appearance.",
+    "free_rpg": "Free runs per game: the run value of what happens outside plate appearances (steals, caught "
+                "stealing, pickoffs, wild pitches, passed balls, balks).",
+    "success": "Success rate: the share of plate appearances that raised the team's run expectancy.",
+    "net_success": "Success rate minus the success rate allowed.",
+    "adj_success": "The success rate the offense would have against the division's average defense at a neutral "
+                   "park.",
+    "net_adj_success": "Adjusted success rate minus the adjusted success rate allowed.",
+    "rpc": "Runs per scoring chance: runs per half-inning in which a runner reached second or third.",
+    "havoc": "Havoc: the defense's strikeouts, double plays, caught stealing, pickoffs and runners thrown out, per "
+             "opposing plate appearance.",
+    "opp_havoc": "The same plays made against the team's own hitters and runners, per its plate appearance "
+                 "(fewer is better).",
+    "experience": "The roster's class year (Fr 1 to Gr 5), weighted by plate appearances and batters faced.",
+    "eff_lineup": "The effective number of hitters: 9 when nine share the plate appearances evenly, more when "
+                  "they are spread wider.",
+    "eff_staff": "The effective number of pitchers, counted the same way from batters faced.",
+
+    # players: who
+    "pos": "Position. In a box score, every position played that game (\"CF/LF\"); in a lineup, the one "
+           "started at.",
+    "position": "Position.",
+    "class": "Class year (Fr., So., Jr., Sr., Gr.).",
+    "bats": "Bats: L, R or S.",
+    "throws": "Throws: L or R.",
+    "bats_throws": "Bats / throws.",
+    "jersey": "Jersey number.",
+    "height": "Height.",
+    "weight": "Weight.",
+    "hometown": "Hometown.",
+    "high_school": "High school.",
+    "previous_school": "The player's previous school.",
+    "major": "Major.",
+    "status": "How the player got onto next season's roster: returning, transfer, freshman or outside_d1.",
+    "last_team": "The player's last team.",
+    "last_season": "The player's last season (coaches(): the coach's last season on a D1 staff).",
+    "source": "Where the numbers come from: the school's official season stats, or PEAR's box scores (a team "
+              "line: the site the box score was read from).",
+    "box_games": "The games with a box score behind the numbers.",
+
+    # hitting
+    "g": "Games.",
+    "gp": "Games played.",
+    "gs": "Games started.",
+    "pa": "Plate appearances.",
+    "ab": "At-bats (a pitching line: at-bats against).",
+    "r": "Runs (a pitching line: runs allowed).",
+    "h": "Hits (a pitching line: hits allowed).",
+    "2b": "Doubles.",
+    "3b": "Triples.",
+    "hr": "Home runs (a pitching line: allowed).",
+    "rbi": "Runs batted in.",
+    "tb": "Total bases.",
+    "bb": "Walks (a pitching line: allowed).",
+    "ibb": "Intentional walks.",
+    "hbp": "Hit by pitch (a pitching line: batters hit).",
+    "so": "Strikeouts.",
+    "kl": "Strikeouts looking.",
+    "sf": "Sacrifice flies.",
+    "sh": "Sacrifice bunts.",
+    "sb": "Stolen bases.",
+    "cs": "Caught stealing.",
+    "gdp": "Grounded into double plays.",
+    "pick": "Times picked off.",
+    "lob": "Left on base.",
+    "fo": "Fly outs.",
+    "go": "Ground outs.",
+    "avg": "Batting average.",
+    "ba": "Batting average.",
+    "slg": "Slugging percentage.",
+    "ops": "On-base plus slugging.",
+    "order": "The row's place in the box score as printed.",
+    "spot": "The batting-order spot the player hit in.",
+    "starter": "True when the player started the game.",
+    "slot": "Lineup slot, 1 to 9.",
+
+    # player value
+    "prv": "PEAR Run Value: runs better than an average player of the division per 100 plate appearances (a "
+           "pitcher: per 100 batters faced). Hitters and pitchers are on one scale.",
+    "re24": "Runs above average by run expectancy: the change in expected runs over the player's plate appearances, added "
+            "up.",
+    "wre24": "RE24 with each plate appearance's value adjusted for the opposing team, player and park.",
+    "wpa": "Win probability added: how much the player's plays moved the team's chance to win, added up (1.0 is one win).",
+    "pli": "The average leverage of the player's plate appearances (1.0 is an average situation).",
+    "sr": "Success rate: the share of the player's plate appearances that raised run expectancy.",
+    "pa_re24": "The plate appearances PRV and RE24 were measured on.",
+    "pa_sr": "The plate appearances the success rate was measured on.",
+
+    # pitching
+    "ip": "Innings pitched (6.2 is six innings and two outs).",
+    "er": "Earned runs.",
+    "era": "Earned run average.",
+    "whip": "Walks and hits per inning pitched.",
+    "decision": "The pitcher's decision: W, L or S.",
+    "wp": "Wild pitches.",
+    "bk": "Balks.",
+    "bf": "Batters faced.",
+    "np": "Pitches thrown.",
+    "role": "The pitcher's role in the game: starter; first_relief (first out of the bullpen); closer (the last "
+            "pitcher of a win by 3 runs or fewer, or anyone credited with the save); middle_relief (any other "
+            "relief). A staff member's role in staffs(): head or assistant.",
+    "first_relief": "Appearances as the first pitcher out of the bullpen.",
+    "middle_relief": "Appearances in middle relief.",
+    "closer": "Appearances as the closer.",
+    "pitches": "Pitches thrown (on a play: the pitches in the plate appearance).",
+    "max_pitches": "The most pitches thrown in one game.",
+    "back_to_back": "Outings on the day of, or the day after, the pitcher's last one.",
+    "series_game": "For a start: the game of a series it was (1, 2 or 3) when the team played the opponent two or "
+                   "more games in a row.",
+    "estimated": "True when the box score has no pitch count and `pitches` is estimated from batters faced.",
+    "outs": "Outs. A pitcher's outing: the outs the pitcher got. A fielder: the outs made while the player was at the position. "
+            "run_expectancy(): the outs in the state.",
+    "days_rest": "Days since the pitcher's last outing.",
+    "won": "True when the team won.",
+    "runs": "Runs the team scored (on a play: runs scored on it).",
+    "runs_allowed": "Runs the team allowed.",
+    "k9": "Strikeouts per nine innings.",
+    "bb9": "Walks per nine innings.",
+    "relief_apps": "Relief appearances.",
+    "p_app": "Pitching appearances.",
+    "p_gs": "Games started on the mound.",
+    "p_w": "Pitching wins.",
+    "p_l": "Pitching losses.",
+    "p_sv": "Saves.",
+    "p_cg": "Complete games.",
+    "p_sho": "Shutouts.",
+    "p_ip": "Innings pitched.",
+    "p_ip_outs": "Outs recorded as a pitcher (innings x 3).",
+    "p_bf": "Batters faced.",
+    "p_ab": "At-bats against.",
+    "p_h": "Hits allowed.",
+    "p_r": "Runs allowed.",
+    "p_er": "Earned runs allowed.",
+    "p_bb": "Walks allowed.",
+    "p_ibb": "Intentional walks issued.",
+    "p_so": "Strikeouts by the pitcher.",
+    "p_kl": "Strikeouts looking by the pitcher.",
+    "p_2b": "Doubles allowed.",
+    "p_3b": "Triples allowed.",
+    "p_hr": "Home runs allowed.",
+    "p_wp": "Wild pitches.",
+    "p_hbp": "Batters hit.",
+    "p_bk": "Balks.",
+    "p_sfa": "Sacrifice flies allowed.",
+    "p_sha": "Sacrifice bunts allowed.",
+    "p_pitches": "Pitches thrown.",
+    "p_strikes": "Strikes thrown.",
+    "p_go": "Ground outs.",
+    "p_fo": "Fly outs.",
+    "p_ir": "Inherited runners.",
+    "p_irs": "Inherited runners who scored.",
+    "p_pk": "Pickoffs.",
+    "p_era": "Earned run average.",
+    "p_whip": "Walks and hits per inning pitched.",
+    "p_baa": "Batting average against.",
+    "p_prv": "PEAR Run Value as a pitcher: runs better than average per 100 batters faced.",
+    "p_re24": "Runs saved by run expectancy over the batters faced.",
+    "p_wre24": "Runs saved, adjusted for the opposing team, player and park.",
+    "p_wpa": "Win probability added as a pitcher.",
+    "p_pli": "The average leverage of the plate appearances pitched.",
+    "p_gmli": "The average leverage on entering from the bullpen.",
+    "p_sr": "The share of batters faced whose plate appearance did not raise run expectancy.",
+    "p_sd": "Shutdowns: relief outings that added 0.06 or more of win probability.",
+    "p_md": "Meltdowns: relief outings that lost 0.06 or more of win probability.",
+    "p_npgs": "Pitches per start.",
+    "p_npmax": "The most pitches in one game.",
+    "p_110": "Starts of 110 or more pitches.",
+
+    # fielding
+    "po": "Putouts.",
+    "a": "Assists.",
+    "e": "Errors.",
+    "fpct": "Fielding percentage.",
+    "pct": "Fielding percentage.",
+    "touches": "Plays whose text names the player's position while the player was at it.",
+    "f_tc": "Total chances.",
+    "f_po": "Putouts.",
+    "f_a": "Assists.",
+    "f_e": "Errors.",
+    "f_fpct": "Fielding percentage.",
+    "f_dp": "Double plays turned.",
+    "f_sba": "Stolen bases allowed (catchers).",
+    "f_csb": "Runners caught stealing (catchers).",
+    "f_pb": "Passed balls.",
+    "f_ci": "Catcher's interference.",
+
+    # team season totals
+    "rs": "Runs scored.",
+    "ra": "Runs allowed.",
+    "ha": "Hits allowed.",
+    "hb": "Batters hit by the team's pitchers.",
+    "pbb": "Walks allowed.",
+    "kp9": "Strikeouts per nine innings.",
+    "wp9": "Walks per nine innings.",
+    "k_bb": "Strikeouts per walk.",
+
+    # play-by-play
+    "seq": "A play's number in its game, in order. In stats(): runs minus expected runs (xR) per game, mostly the "
+           "order the events came in, which doesn't carry over.",
+    "inning": "Inning.",
+    "half": "top or bottom.",
+    "text": "The play as the scorer wrote it.",
+    "hitter": "The batter's name; blank on a play that isn't a plate appearance.",
+    "hitter_id": "The batter's PEAR player id.",
+    "pitcher": "The pitcher's name. In team_lineups(): the starting pitcher.",
+    "pitcher_id": "The pitcher's PEAR player id.",
+    "pre_play_first": "The runner on first before the play (a player id, or the name as printed).",
+    "pre_play_second": "The runner on second before the play.",
+    "pre_play_third": "The runner on third before the play.",
+    "post_play_first": "The runner on first after the play.",
+    "post_play_second": "The runner on second after the play.",
+    "post_play_third": "The runner on third after the play.",
+    "pre_play_outs": "Outs before the play.",
+    "post_play_outs": "Outs after the play.",
+    "valid": "True when the play's half-inning read cleanly (runners and outs add up).",
+    "event": "What happened. A plate appearance: 1B, 2B, 3B, HR, K, BB, IBB, HBP, CI (catcher's interference), E "
+             "(reached on an error), FC (fielder's choice), DP (double or triple play), SF, SH (sacrifice bunt), "
+             "OUT (any other out). A baserunning play: SB, CS, PO (picked off), WP, PB, BK, DI (defensive "
+             "indifference), RUN (any other advance, run or out on the bases). Blank on a substitution or a note.",
+    "balls": "Balls in the count the last pitch was thrown on. Blank where the play text prints no pitches (most of D2 / D3 before "
+             "2026).",
+    "strikes": "Strikes in the count the last pitch was thrown on.",
+    "pitch_sequence": "The pitches as the scorer printed them: B ball, K called strike, S swinging strike, F "
+                      "foul, H hit by pitch. A ball put in play is not listed.",
+    "contact": "A ball in play as the scorer described it: ground, fly, line, pop or bunt. Outs nearly always "
+               "say; hits rarely do.",
+    "fielders": "The fielders the play names, in the order written: a list of {pos, player_id, player}, the "
+                "player whoever was at that position on that play.",
+    "bases": "The runners on, first-second-third: \"100\" is a runner on first, \"011\" second and third.",
+    "re": "Run expectancy: the runs an average team scores from this state to the end of the inning.",
+    "plays": "The plays the number was measured on.",
+
+    # box score game details
+    "available": "True when the game has a stored box score.",
+    "source_url": "The box score page the game was read from.",
+    "box_score_url": "The school's box score page.",
+    "expected": "Each side's expected runs (xR), by inning and in total, and postgame win expectancy.",
+    "pregame": "PEAR's projection the morning of the game: line, win probability, projected runs.",
+    "pregame_line": "PEAR's line the morning of the game.",
+    "pregame_home_win_prob": "The home team's chance to win the morning of the game.",
+    "pregame_home_runs": "The runs PEAR projected for the home team.",
+    "pregame_away_runs": "The runs PEAR projected for the away team.",
+    "pregame_total": "The total runs PEAR projected.",
+    "pregame_before_game": "True when the pregame numbers come from the ratings as they stood before the game.",
+
+    # coaches
+    "title": "The coach's title as the school lists it.",
+    "first_season": "The coach's first season on a D1 staff.",
+    "head_seasons": "Seasons as a D1 head coach, 2014 on.",
+    "head_wins": "Wins as a D1 head coach, 2014 on.",
+    "head_losses": "Losses as a D1 head coach, 2014 on.",
+    "best_rating_rank": "The best final rating rank of a team the coach was head coach of.",
+    "head_team": "The team the coach is head coach of.",
+    "tenures": "The coach's head coaching tenures: team, first and last season, record.",
+
+    # returning production
+    "roster_label": "The roster page the players were read from.",
+    "players": "Players on the roster.",
+    "returning": "Players back from last season's team.",
+    "transfer": "Players who came from another D1 team.",
+    "freshman": "Freshmen.",
+    "outside_d1": "Players who came from outside D1.",
+    "hit_raa": "Hitting runs above average last season by the players on this roster.",
+    "hit_raa_ret": "The returners' part of `hit_raa`.",
+    "hit_raa_tr": "The transfers' part of `hit_raa`.",
+    "pitch_raa": "Pitching runs above average last season by the players on this roster.",
+    "pitch_raa_ret": "The returners' part of `pitch_raa`.",
+    "pitch_raa_tr": "The transfers' part of `pitch_raa`.",
+    "ret_ab": "The share of last season's at-bats that return.",
+    "ret_ip": "The share of last season's innings that return.",
+    "added_ab": "At-bats transfers had last season, as a share of the team's.",
+    "added_ip": "Innings transfers pitched last season, as a share of the team's.",
+    "last_ab": "The team's at-bats last season.",
+    "last_ip_outs": "The team's outs pitched last season.",
+
+    # lookup
+    "key": "A Lookup field's key: what a condition's `field` takes.",
+    "label": "The field's name on the Lookup page.",
+    "group": "The field's group on the Lookup page.",
+    "unit": "The field's unit: n (a count), a rate, runs, ...",
+    "kind": "What the field describes: game, team or player.",
+    "r_home": "Runs by the home team.",
+    "r_away": "Runs by the away team.",
+}
+
+_SIDES = {"home": "The home team's", "away": "The away team's", "opponent": "The opponent's", "opp": "The opponent's",
+          "team": "This team's"}
+_FIELD = {"c": "catcher", "1b": "first base", "2b": "second base", "3b": "third base", "ss": "shortstop",
+          "lf": "left field", "cf": "center field", "rf": "right field", "dh": "designated hitter", "p": "pitcher",
+          "dp": "designated player"}
+_ORDINAL = {1: "1st", 2: "2nd", 3: "3rd"}
+_EXPECTED = {"xr": "expected runs (xR)", "win_exp": "postgame win expectancy", "innings": "expected runs inning by inning"}
+
+
+def _lower(text: str) -> str:
+    """A meaning as the tail of a sentence: its first letter lowered unless the first word is all capitals."""
+    return text[:1].lower() + text[1:] if text[1:2].islower() else text
+
+
+def meaning(name: str) -> Optional[str]:
+    """What a column means: its entry, or one worked out from the name it is built on; None with neither."""
+    name = str(name)
+    if name in COLUMNS:
+        return COLUMNS[name]
+    if name.endswith("_rank") and (base := meaning(name[:-5])):
+        return f"Rank in the division (1 is best) of `{name[:-5]}`: {_lower(base)}"
+    if m := re.fullmatch(r"ranks_(hitting|pitching)_(\w+)_(rank|of)", name):
+        what = "The player's rank" if m[3] == "rank" else "How many players were ranked"
+        who = "hitters" if m[1] == "hitting" else "pitchers"
+        return f"{what} in `{m[2]}` among the division's qualified {who} that season."
+    if m := re.fullmatch(r"pos_(\w+)", name):
+        return f"Starts at {_FIELD.get(m[1], m[1].upper())}."
+    if m := re.fullmatch(r"slot_(\d)", name):
+        return f"Starts batting {_ORDINAL.get(int(m[1]), m[1] + 'th')}."
+    if (m := re.fullmatch(r"expected_(home|away)_(\w+)", name)) and m[2] in _EXPECTED:
+        return f"{_SIDES[m[1]]} {_EXPECTED[m[2]]}."
+    if m := re.fullmatch(r"(batting|pitching)_(\w+)", name):
+        base = (meaning(f"p_{m[2]}") if m[1] == "pitching" else None) or meaning(m[2])
+        if base:
+            return f"From the player's {m[1]} line that game: {_lower(base)}"
+    if name.startswith("d_") and (base := meaning(name[2:])):
+        return f"Allowed by the team's pitching and defense (lower is better): {_lower(base)}"
+    for prefix, whose in _SIDES.items():
+        if name.startswith(prefix + "_") and (base := meaning(name[len(prefix) + 1:])):
+            return f"{whose} `{name[len(prefix) + 1:]}`: {_lower(base)}"
+    return None
+
+
+def describe(of: Union[None, str, pd.DataFrame, Iterable[str]] = None) -> pd.DataFrame:
+    """`column` and `meaning` for a table's columns (a DataFrame or a list of names), for every entry whose name or
+    meaning contains a text, or for the whole dictionary (None)."""
+    if of is None:
+        names = list(COLUMNS)
+    elif isinstance(of, str):
+        text = of.casefold()
+        names = [c for c, m in COLUMNS.items() if text in c or text in m.casefold()]
+        if of not in names and meaning(of):
+            names.insert(0, of)
+    else:
+        names = [str(c) for c in (of.columns if isinstance(of, pd.DataFrame) else of)]
+    return pd.DataFrame({"column": names, "meaning": [meaning(c) or "" for c in names]})

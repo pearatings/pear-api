@@ -12,10 +12,12 @@ same name in every table. `team`, `conference`, `season`, `date`, `rating` (the 
 import datetime as _dt
 import difflib
 import functools
+import inspect
+import io
+import json as _json
 import os
 import re
 import time
-import warnings
 from typing import Any, Dict, Iterable, List, Optional, Union
 from urllib.parse import quote
 
@@ -23,6 +25,7 @@ import pandas as pd
 import requests
 
 from . import __version__
+from .columns import describe as _describe
 from .errors import (APIError, AuthenticationError, InvalidRequestError, NotFoundError, PearError,
                      RateLimitError, TierError)
 
@@ -32,6 +35,11 @@ _ERRORS = {400: InvalidRequestError, 401: AuthenticationError, 403: Authenticati
            422: InvalidRequestError, 429: RateLimitError}
 _PAGE = 200  # the API's largest page for the player leaderboard and Lookup
 _MAX_WAIT = 60  # the longest the client sleeps on a rate limit: the per-minute limit resets within a minute
+_GATEWAY = (502, 503, 504)  # what the server in front of the API answers while the API restarts
+_BACKOFF = 1.0  # seconds before the first retry of a failed call; each later one waits three times longer
+_USAGE = {"X-RateLimit-Limit-Minute": "minute_limit", "X-RateLimit-Remaining-Minute": "minute_left",
+          "X-RateLimit-Limit-Month": "month_limit", "X-RateLimit-Remaining-Month": "month_left"}
+_SEASON_TABLES = ("batting", "pitching", "teams", "lineups")
 
 Date = Union[str, _dt.date]
 
@@ -132,6 +140,16 @@ def _table(data: dict, key: str, rename: Optional[dict] = None) -> pd.DataFrame:
     return df
 
 
+def _season_tables(data: dict, **tables) -> Dict[str, pd.DataFrame]:
+    """Each list of records as a DataFrame, its attrs the response's team and season."""
+    out = {}
+    for name, rows in tables.items():
+        df = _records(rows)
+        df.attrs = {"team": data.get("team"), "season": data.get("season")}
+        out[name] = df
+    return out
+
+
 def _drop_none(d: Optional[dict]) -> Optional[dict]:
     return None if d is None else {k: v for k, v in d.items() if v is not None}
 
@@ -150,22 +168,96 @@ def _plain(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).casefold())
 
 
-def _leaving(instead: str):
-    """Marks a method that 2.0.0 removes: it still works, and warns with what to use instead."""
-    def wrap(fn):
-        @functools.wraps(fn)
-        def inner(self, *args, **kwargs):
-            warnings.warn(f"pear.{fn.__name__}() will be removed in pearatings 2.0.0. {instead}",
-                          FutureWarning, stacklevel=2)
-            return fn(self, *args, **kwargs)
-        inner.__doc__ = f"Leaving in 2.0.0. {instead}"
-        inner.leaving = instead
-        return inner
-    return wrap
+# Methods 1.3.0 removed, with what to use instead: calling one raises AttributeError with this text.
+_NO_BRACKETS = "Bracket simulations are no longer in the client; the projected field is in tournament_outlook()."
+_REMOVED = {
+    "team_stats": "Use season_totals(): the same table under the name that says what it is.",
+    "team": "Use ratings() or stats(season) with team_schedule(team): the same numbers and games.",
+    "team_conferences": 'Use the conference column of ratings() or stats(season): '
+                        'dict(zip(df["team"], df["conference"])).',
+    "conferences": 'Use conference_ratings(season)["conference"], or the conference column of ratings().',
+    "conference_standings": 'Use ratings() and keep one conference: df[df["conference"] == "SEC"].',
+    "records": "Use stats() for wins, losses and pcr, or projections() for conference records.",
+    "pcr_ranks": 'Use the pcr column of ratings(): dict(zip(df["team"], df["pcr"])).',
+    "twitter": "Use the twitter column of team_info().",
+    "cities": "Use the city and state columns of team_info().",
+    "coach_tenures": "Use coaches(): each coach's row has the head coaching totals and a tenures list.",
+    "conference_projections": "Use projections(): the same table plus, on the Pro tier, the season simulation.",
+    "season_projection": "Use projections(): one row per team with the simulation's columns joined on.",
+    "historical_table": "Use history() with no team.",
+    "lookup_options": "Use lookup_fields(); the seasons and scopes are listed in help(pear.lookup).",
+    "tournament_regionals": "The games are in schedule() and games(); the field is in tournament_outlook().",
+    "tournament_team": "A team's numbers are in ratings() and stats(); the field is in tournament_outlook().",
+    "simulate_bracket": _NO_BRACKETS,
+    "d2_simulate_cary": _NO_BRACKETS,
+    "naia_simulate_regional": _NO_BRACKETS,
+    "naia_simulate_ws": _NO_BRACKETS,
+    "naia_ws_odds": _NO_BRACKETS,
+}
+
+
+def _same(a, b) -> bool:
+    try:
+        return type(a) is type(b) and bool(a == b)
+    except (TypeError, ValueError):
+        return False
+
+
+def _stack(parts: list):
+    """[(season, result)] as one result: DataFrames stacked with a `season` column (dicts of them table by table),
+    attrs the ones every season shares plus `seasons`."""
+    first = parts[0][1]
+    if isinstance(first, dict):
+        names = list(dict.fromkeys(k for _, r in parts for k in r))
+        return {k: _stack([(s, r[k]) for s, r in parts if k in r]) for k in names}
+    if not isinstance(first, pd.DataFrame):
+        return {s: r for s, r in parts}
+    frames = []
+    for season, df in parts:
+        if "season" not in df.columns:
+            df = df.copy()
+            df.insert(0, "season", season)
+        frames.append(df)
+    out = pd.concat(frames, ignore_index=True)
+    attrs = {}
+    for k, v in first.attrs.items():
+        values = [df.attrs.get(k) for _, df in parts]
+        if k == "season":
+            continue
+        if all(isinstance(x, list) for x in values):
+            attrs[k] = [y for x in values for y in x]
+        elif all(_same(x, v) for x in values):
+            attrs[k] = v
+    out.attrs = {**attrs, "seasons": [s for s, _ in parts]}
+    return out
+
+
+def _many_seasons(fn):
+    """Lets a method's `season` be a list or range of seasons: one API call per season (as many as the method makes
+    for one), the results stacked with a `season` column."""
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        season = bound.arguments.get("season")
+        if season is None or isinstance(season, (int, str)) or not isinstance(season, Iterable):
+            return fn(*args, **kwargs)
+        parts = []
+        for one in season:
+            bound.arguments["season"] = int(one)
+            parts.append((int(one), fn(*bound.args, **bound.kwargs)))
+        if not parts:
+            raise ValueError("season is empty: pass a season or a list of seasons")
+        return _stack(parts)
+    inner.__doc__ = (fn.__doc__ or "") + ("\n\n        `season` also takes a list or range of seasons: one API call per "
+                                          "season, stacked with a `season` column (attrs: seasons).")
+    return inner
 
 
 _GAME_SPORT = {"B": "baseball", "S": "softball"}
-_GAME_PARTS = ("batting", "pitching", "teams", "plays")
+_GAME_PARTS = ("batting", "pitching", "teams", "plays", "lineups")
+_FIELD_ORDER = ("c", "1b", "2b", "3b", "ss", "lf", "cf", "rf", "dh", "p")
 
 
 def _game_path(game_id: str) -> str:
@@ -181,7 +273,8 @@ def _game_path(game_id: str) -> str:
 def _box_tables(games: List[dict]) -> Dict[str, pd.DataFrame]:
     """Games from the box score / play-by-play endpoints stacked into tables, each row tagged with its game_id:
     `games` (one row per game: date, home_team, home_score, ...), and those of `batting`, `pitching`, `teams`
-    (team lines), `plays` that the games carry."""
+    (team lines), `plays` and `lineups` (the starting nines: side, slot, player_id, player, pos) that the games
+    carry."""
     out = {"games": []}
     for g in games:
         gid = g["game_id"]
@@ -190,7 +283,10 @@ def _box_tables(games: List[dict]) -> Dict[str, pd.DataFrame]:
             value = g.get(part)
             if value is None:
                 continue
-            rows = value if isinstance(value, list) else [r for v in value.values() for r in (v if isinstance(v, list) else [v])]
+            if part == "lineups":
+                rows = [dict(side=side, **b) for side, lineup in value.items() for b in (lineup or {}).get("batters", [])]
+            else:
+                rows = value if isinstance(value, list) else [r for v in value.values() for r in (v if isinstance(v, list) else [v])]
             out.setdefault(part, []).extend(dict(r, game_id=gid) for r in rows)
     return {k: _records(v) for k, v in out.items()}
 
@@ -211,16 +307,28 @@ class Pear:
     `wait` (default True): when a call passes your tier's per-minute limit, the client sleeps until the minute
     resets (60 seconds at most) and sends it again, so a loop over teams just runs. The monthly limit is never
     waited on: that raises RateLimitError. Pass wait=False to get RateLimitError for both.
+
+    `retries` (default 2): a call that never reached the API (the connection failed, or the server in front of it
+    answered 502 / 503 / 504, as it does for a few seconds while the API restarts) is sent again after 1 second,
+    then 3. An error the API itself returns is never retried. retries=0 raises at once.
+
+    `pear.usage` has what the last call's response said your key has left (minute_limit, minute_left, month_limit,
+    month_left) and `pear.calls_left` is the month's; reading them is not a call.
+
+    Any method's `season` also takes a list or range of seasons (one call per season); `pear.columns()` says what a
+    column means; `find_game()` and `find_player()` return ids.
     """
 
     def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, timeout: float = 60,
-                 wait: bool = True):
+                 wait: bool = True, retries: int = 2):
         self.api_key = api_key or os.environ.get("PEAR_API_KEY")
         if not self.api_key:
             raise AuthenticationError("No API key: pass Pear(api_key=...) or set the PEAR_API_KEY environment variable")
         self.base_url = (base_url or os.environ.get("PEAR_API_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.timeout = timeout
         self.wait = wait
+        self.retries = retries
+        self.usage: Dict[str, int] = {}
         self.session = requests.Session()
         self.session.headers.update({"X-API-Key": self.api_key, "User-Agent": f"pearatings-python/{__version__}"})
         self._team_names: Dict[tuple, List[str]] = {}
@@ -229,36 +337,64 @@ class Pear:
     def __repr__(self):
         return f"Pear(base_url={self.base_url!r})"
 
+    def __getattr__(self, name: str):
+        if name in _REMOVED:
+            raise AttributeError(f"pear.{name}() was removed in pearatings 1.3.0. {_REMOVED[name]}")
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     # ------------------------------------------------------------------ plumbing
 
     def _request(self, method: str, path: str, params: Optional[dict] = None, json: Optional[dict] = None):
-        for attempt in range(3):
+        waits = tries = 0
+        while True:
             try:
                 r = self.session.request(method, f"{self.base_url}/v1/{path}", params=_drop_none(params),
                                          json=_drop_none(json), timeout=self.timeout)
+            except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
+                if tries >= self.retries:
+                    raise PearError(f"Could not reach {self.base_url}: {e}") from e
+                time.sleep(_BACKOFF * 3 ** tries)
+                tries += 1
+                continue
             except requests.RequestException as e:
                 raise PearError(f"Could not reach {self.base_url}: {e}") from e
+            if r.status_code in _GATEWAY and tries < self.retries and self._detail(r) is None:
+                time.sleep(_BACKOFF * 3 ** tries)
+                tries += 1
+                continue
             if r.status_code != 429:
                 break
             after = r.headers.get("Retry-After")
             after = int(after) if after and str(after).isdigit() else None
-            if not self.wait or attempt == 2 or after is None or after > _MAX_WAIT:
-                try:
-                    detail = r.json().get("detail", r.text)
-                except ValueError:
-                    detail = r.text or r.reason
-                raise RateLimitError(f"429: {detail}", status_code=429, retry_after=after)
+            if not self.wait or waits == 2 or after is None or after > _MAX_WAIT:
+                raise RateLimitError(f"429: {self._detail(r) or r.text or r.reason}", status_code=429, retry_after=after)
             time.sleep(after + 1)
+            waits += 1
+        left = {name: int(r.headers[h]) for h, name in _USAGE.items() if str(r.headers.get(h, "")).lstrip("-").isdigit()}
+        if left:
+            self.usage = left
         if r.status_code >= 400:
-            try:
-                detail = r.json().get("detail", r.text)
-            except ValueError:
-                detail = r.text or r.reason
+            detail = self._detail(r) or r.text or r.reason
             tier = r.headers.get("X-Pear-Required-Tier")
             if r.status_code == 403 and tier:
                 raise TierError(f"403: {detail}", status_code=403, required_tier=tier)
             raise _ERRORS.get(r.status_code, APIError)(f"{r.status_code}: {detail}", status_code=r.status_code)
         return r
+
+    @staticmethod
+    def _detail(r):
+        """The API's own error message, or None when the response is not one (a gateway's page)."""
+        try:
+            body = r.json()
+        except ValueError:
+            return None
+        return body.get("detail") if isinstance(body, dict) else None
+
+    @property
+    def calls_left(self) -> Optional[int]:
+        """API calls left this month, as of your last call (None before the first one, or for a key without a
+        monthly limit). Not an API call; account() has the full picture and is one."""
+        return self.usage.get("month_left")
 
     def get(self, path: str, **params) -> Any:
         """Raw GET of any /v1 path (without the /v1/ prefix); returns the JSON as is, with the API's own names.
@@ -275,12 +411,6 @@ class Pear:
         if division not in DIVISIONS.get(sport, ()):
             raise ValueError(f"Unknown sport/division {sport}/{division}; choose from {DIVISIONS}")
         return f"{sport}/{division}"
-
-    def _only(self, allowed, sport: str, division: str) -> str:
-        path = self._div(sport, division)
-        if path not in allowed:
-            raise ValueError(f"Only available for {', '.join(allowed)}")
-        return path
 
     def _known(self, team: str, where: str, season: Optional[int] = None) -> str:
         """`team` as the API spells it. A name that differs only by case, spaces or punctuation is corrected;
@@ -349,11 +479,13 @@ class Pear:
         path = f"{self._div(sport, division)}/ratings" + (f"/{_seg(date)}" if date else "")
         return _table(self.get(path), "teams")
 
+    @_many_seasons
     def preseason(self, season: int, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
         """A season's preseason ratings: the projection the season started from. D1 baseball has them back to
         2001; other divisions from 2026."""
         return _table(self.get(f"{self._div(sport, division)}/preseason", season=season), "teams")
 
+    @_many_seasons
     def stats(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
         """Every team's PEAR numbers for a season (default: current): rating and rating_rank, resume, killshots,
         adjusted offense / defense, and (Pro tier) starter / reliever / weekend / midweek staff values. For a
@@ -361,6 +493,7 @@ class Pear:
         attrs: date, season."""
         return _table(self.get(f"{self._div(sport, division)}/stats", season=season), "stats")
 
+    @_many_seasons
     def season_totals(self, season: Optional[int] = None, *, sport: str = "baseball",
                       division: str = "d1") -> pd.DataFrame:
         """Every team's season totals, the standard box score stats (default: current; a finished season's are its
@@ -395,12 +528,14 @@ class Pear:
         (baseball) and `logo` (its API path; logo() fetches it)."""
         return _table(self.get(f"{self._div(sport, division)}/team-info"), "teams")
 
+    @_many_seasons
     def conference_ratings(self, season: Optional[int] = None, *, sport: str = "baseball",
                            division: str = "d1") -> pd.DataFrame:
         """Each conference's strength for a season (default: current; past seasons at the end), strongest first:
         teams, avg_rating, median_rating, best_team and best_team_rating, best_pcr, rank. attrs: season, date."""
         return _table(self.get(f"{self._div(sport, division)}/conference-ratings", season=season), "conferences")
 
+    @_many_seasons
     def park_factors(self, season: Optional[int] = None, *, sport: str = "baseball",
                      division: str = "d1") -> pd.DataFrame:
         """Each home park's effect by season (default: every season): `team` (the home team), `park` (runs per plate
@@ -443,6 +578,7 @@ class Pear:
             people.attrs = attrs
         return people
 
+    @_many_seasons
     def head_coaches(self, season: Optional[int] = None, *, team: Optional[str] = None) -> pd.DataFrame:
         """The head coach of every D1 baseball team for a season, or for every season since 2014 when `season` is
         left out: season, team, coach_id, coach, the team's wins and losses and its final rating_rank. `team`
@@ -454,6 +590,7 @@ class Pear:
             return call(None)
         return self._for_team(call, team, "baseball/d1", season, empty=lambda df: df.empty)
 
+    @_many_seasons
     def staffs(self, season: Optional[int] = None, *, team: Optional[str] = None) -> pd.DataFrame:
         """D1 baseball coaching staffs for a season (default: current), one row per staff member: season, team,
         coach_id, coach, title, role (head, pitching, hitting, assistant, volunteer, staff). `team` keeps one
@@ -487,6 +624,7 @@ class Pear:
             df.attrs = attrs
         return df
 
+    @_many_seasons
     def schedule(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
         """Every game of a season (default: current) in one call, oldest first: game_id (not NAIA), date, time,
         home_team, away_team, neutral, scores once played, PEAR's line (`spread` as a number, `line` as text),
@@ -515,6 +653,7 @@ class Pear:
                 out[side] = round(out[side] / 100, 4)
         return out
 
+    @_many_seasons
     def team_schedule(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                       division: str = "d1") -> pd.DataFrame:
         """A team's full season, one row per game with its projection or result: date, opponent, location (home,
@@ -527,6 +666,7 @@ class Pear:
             df["location"] = df["location"].str.lower()
         return df
 
+    @_many_seasons
     def team_game_log(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                       division: str = "d1") -> pd.DataFrame:
         """A team's season game by game (default: current): opponent, location, result, team_score, opp_score,
@@ -598,6 +738,7 @@ class Pear:
 
     # ------------------------------------------------------------------ players
 
+    @_many_seasons
     def players(self, season: Optional[int] = None, *, side: str = "hitting", sort: Optional[str] = None,
                 order: Optional[str] = None, conferences: Union[None, str, Iterable[str]] = None,
                 positions: Union[None, str, Iterable[str]] = None, search: Optional[str] = None,
@@ -625,6 +766,7 @@ class Pear:
         data["players"] = pages
         return _table(data, "players")
 
+    @_many_seasons
     def roster(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                division: str = "d1") -> pd.DataFrame:
         """A team's players for a season with their season stats (hitting, pitching `p_*`, fielding `f_*`) and
@@ -641,6 +783,7 @@ class Pear:
             raise ValueError(f"Unknown sport {sport}")
         return _table(self.get(f"{sport}/players/search", q=name), "players", {"name": "player"})
 
+    @_many_seasons
     def returning(self, season: Optional[int] = None) -> pd.DataFrame:
         """D1 baseball: each team's returning production for the coming season (default: current), from its
         roster: player counts by status, last season's hitting / pitching runs above average of the players it has
@@ -648,6 +791,7 @@ class Pear:
         ret_ip) or added (added_ab, added_ip), and ranks. attrs: season. Plus tier."""
         return _table(self.get("baseball/d1/returning", season=season), "teams")
 
+    @_many_seasons
     def portal(self, season: Optional[int] = None, *, team: Optional[str] = None) -> pd.DataFrame:
         """D1 baseball: every player on a new team's roster for the coming season, status "transfer" (from another
         D1 team: last_team, last_season) or "outside_d1" (previous_school), with last D1 season pa / prv and
@@ -675,14 +819,24 @@ class Pear:
     def box_score(self, game_id: str) -> dict:
         """One game's box score by PEAR game id (the `game_id` column of games() / schedule() / team_schedule()):
         `game` (a nested dict: date, neutral, home and away with team, score, hits, errors, innings, and expected
-        runs) and DataFrames `batting`, `pitching` (both teams; `side` says which) and `teams` (team lines). Sport
-        and division come from the id. Pro tier."""
+        runs) and DataFrames `batting`, `pitching` (both teams; `side` says which; each pitcher's `role`: starter,
+        first_relief, middle_relief or closer), `teams` (team lines) and `lineups` (each side's starting nine: slot,
+        player_id, player, pos; the starting pitcher is the pitching row whose role is "starter"). Sport and
+        division come from the id. Pro tier."""
         return self._game(game_id, "box-score")
 
     def play_by_play(self, game_id: str) -> pd.DataFrame:
-        """One game's plays, in order: the play, batter, pitcher, base-out state before and after, home_win_prob
-        after it. attrs: the game (date, home, away, pregame win probability, Excitement Index).
-        Pro tier."""
+        """One game's plays, in order: the play's `text`, batter (hitter, hitter_id), pitcher, base-out state before
+        and after, home_win_prob after it, and what happened on it:
+        - `event`: 1B 2B 3B HR, K, BB, IBB, HBP, CI, E, FC, DP, SF, SH, OUT for a plate appearance; SB, CS, PO, WP,
+          PB, BK, DI, RUN (any other advance or out on the bases) for a baserunning play; None on a substitution.
+        - `balls`, `strikes`: the count the last pitch was thrown on; `pitch_sequence`: the pitches before a ball in
+          play, or all of them (B ball, K called strike, S swinging strike, F foul, H hit by pitch); `pitches`: how
+          many the plate appearance took. None where the scorer didn't record pitches.
+        - `contact`: ground, fly, line, pop or bunt, when the play says (nearly every out in play, few hits).
+        - `fielders`: a list of {pos, player_id, player} for each fielder the play names, in the order written
+          (`plays.explode("fielders")` gives one row per fielder).
+        attrs: the game (date, home, away, pregame win probability, Excitement Index). Pro tier."""
         data = self.get(f"{_game_path(game_id)}/play-by-play/{_seg(game_id)}")
         return _table(data, "plays")
 
@@ -696,6 +850,7 @@ class Pear:
         tables.pop("games")
         return {"game": _keys({k: v for k, v in data.items() if k not in _GAME_PARTS}), **tables}
 
+    @_many_seasons
     def team_box_scores(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                         division: str = "d1") -> Dict[str, pd.DataFrame]:
         """Every box score of a team's season (default: current) in one call, stacked into DataFrames tagged with
@@ -703,6 +858,7 @@ class Pear:
         lines). Pro tier."""
         return self._team_games(team, season, "box-scores", sport, division)
 
+    @_many_seasons
     def team_play_by_play(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                           division: str = "d1") -> pd.DataFrame:
         """Every play of a team's season (default: current) in one call, one row per play tagged with `game_id`.
@@ -713,11 +869,105 @@ class Pear:
                        "games": tables["games"].to_dict("records")}
         return plays
 
+    @_many_seasons
     def team_games(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                    division: str = "d1") -> Dict[str, pd.DataFrame]:
         """team_box_scores() plus `plays`: every game of a team's season, everything, in one call. Pro tier."""
         return self._team_games(team, season, "games", sport, division)
 
+    @_many_seasons
+    @_many_seasons
+    def season_box_scores(self, season: int, *, tables: Iterable[str] = _SEASON_TABLES,
+                          sport: str = "baseball", division: str = "d1") -> Dict[str, pd.DataFrame]:
+        """Every box score of a division's season, one API call per table: DataFrames `batting`,
+        `pitching` (with each pitcher's `role`), `teams` (team lines) and `lineups` (each side's starting nine), as
+        box_score() gives them, every row with `game_id` and `date`. `tables` picks which to fetch. A D1 season is
+        about 8,500 games (240,000 batting lines); the files are refreshed when the data updates, so a game finished
+        today arrives with the next update. schedule(season) has the games themselves. Not NAIA. Pro tier."""
+        where = self._div(sport, division)
+        tables = [tables] if isinstance(tables, str) else list(tables)
+        unknown = [t for t in tables if t not in _SEASON_TABLES]
+        if unknown:
+            raise ValueError(f"Unknown table {unknown[0]!r}: choose from {_SEASON_TABLES} (plays: season_play_by_play())")
+        return {t: self._season_file(where, season, t) for t in tables}
+
+    @_many_seasons
+    def season_play_by_play(self, season: int, *, sport: str = "baseball",
+                            division: str = "d1") -> pd.DataFrame:
+        """Every play of a division's season in one API call, one row per play with `game_id` and
+        `date` and play_by_play()'s columns (text, base-out state, event, balls, strikes, pitch_sequence, pitches,
+        contact, fielders, home_win_prob). A D1 season is about 850,000 plays: a 32 MB download and about 400 MB as
+        a DataFrame. Refreshed when the data updates. Not NAIA. attrs: season. Pro tier."""
+        return self._season_file(self._div(sport, division), season, "plays")
+
+    def _season_file(self, where: str, season: int, table: str) -> pd.DataFrame:
+        r = self._request("GET", f"{where}/season/{int(season)}/{table}")
+        df = _tidy(pd.read_csv(io.BytesIO(r.content), dtype={"player_id": str, "jersey": str}, low_memory=False))
+        if "fielders" in df.columns:
+            df["fielders"] = df["fielders"].map(lambda cell: _json.loads(cell) if isinstance(cell, str) else [])
+        df.attrs = {"season": int(season)}
+        return df
+
+    @_many_seasons
+    def team_pitching_usage(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
+                            division: str = "d1") -> Dict[str, pd.DataFrame]:
+        """How a team used its pitchers over a season (default: current), every pitcher: DataFrames `games` (date,
+        opponent, site "@" / "N" / "", won, runs, runs_allowed, pitches: the whole staff's), `pitchers` (g, gs,
+        first_relief, middle_relief, closer, ip, pitches, max_pitches, back_to_back) and `outings` (one row per
+        appearance: player_id, player, game_id, date, role, series_game, pitches, estimated, outs, days_rest).
+        attrs: team, season. Pro tier."""
+        data = self._team_part(team, season, "pitching-usage", sport, division)
+        pitchers = data["pitchers"]
+        return _season_tables(data, games=data["games"],
+                              pitchers=[{k: v for k, v in p.items() if k != "outings"} for p in pitchers],
+                              outings=[{"player_id": p["player_id"], "player": p["player"], **o}
+                                       for p in pitchers for o in p["outings"]])
+
+    @_many_seasons
+    def team_lineups(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
+                     division: str = "d1") -> Dict[str, pd.DataFrame]:
+        """A team's starting lineups and starting pitchers over a season (default: current): DataFrames `games`
+        (game_id, date, opponent, pitcher_id, pitcher), `lineups` (one row per game and slot: game_id, date,
+        opponent, slot, player_id, player, pos), `batters` (each hitter's starts: gs, then pos_c ... pos_dh by
+        position and slot_1 ... slot_9 by lineup slot) and `pitchers` (each starting pitcher's gs). attrs: team,
+        season. Pro tier."""
+        data = self._team_part(team, season, "lineups", sport, division)
+        games = [{**{k: v for k, v in g.items() if k not in ("pitcher", "batters")},
+                  "pitcher_id": (g.get("pitcher") or {}).get("player_id"), "pitcher": (g.get("pitcher") or {}).get("player")}
+                 for g in data["games"]]
+        lineups = [{"game_id": g["game_id"], "date": g["date"], "opponent": g["opponent"], **b}
+                   for g in data["games"] for b in g["batters"]]
+        batters = [{"player_id": b["player_id"], "player": b["player"], "gs": b["gs"],
+                    **{f"pos_{p}": n for p, n in b["positions"].items()}, **{f"slot_{n}": c for n, c in b["slots"].items()}}
+                   for b in data["batters"]]
+        out = _season_tables(data, games=games, lineups=lineups, batters=batters, pitchers=data["pitchers"])
+        df = out["batters"]
+        positions = [c for c in df.columns if c.startswith("pos_")]
+        counts = ([f"pos_{p}" for p in _FIELD_ORDER if f"pos_{p}" in positions]
+                  + [c for c in positions if c[4:] not in _FIELD_ORDER]
+                  + [f"slot_{n}" for n in range(1, 10) if f"slot_{n}" in df.columns])
+        if len(df):
+            out["batters"] = df[["player_id", "player", "gs"] + counts].fillna({c: 0 for c in counts}).astype({c: int for c in counts})
+            out["batters"].attrs = df.attrs
+        return out
+
+    @_many_seasons
+    def team_fielding(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
+                      division: str = "d1") -> pd.DataFrame:
+        """A team's fielding by position over a season (default: current), one row per player and position: g, gs,
+        outs and innings there (from the play-by-play, which follows every substitution, so a player who moved
+        mid-game counts at each position), touches (plays naming his position while he was there), and po, a, e,
+        fpct from the box scores of the games where that was his only position (box_games of them). attrs: team,
+        season. Pro tier."""
+        return _table(self._team_part(team, season, "fielding", sport, division), "fielding")
+
+    def _team_part(self, team, season, endpoint, sport, division) -> dict:
+        where = self._div(sport, division)
+        return self._for_team(
+            lambda t: self.get(f"{where}/team/{_seg(t)}/{endpoint}" + (f"/{int(season)}" if season else "")),
+            team, where, season)
+
+    @_many_seasons
     def run_expectancy(self, season: Optional[int] = None, *, sport: str = "baseball",
                        division: str = "d1") -> pd.DataFrame:
         """A season's run expectancy matrix (default: newest): bases ("100" = runner on first), outs, re (expected
@@ -733,6 +983,68 @@ class Pear:
             tables["games"].attrs = {"team": data["team"], "season": data["season"]}
             return tables
         return self._for_team(call, team, where, season)
+
+    # ------------------------------------------------------------------ finding ids and columns
+
+    def find_game(self, team: str, date: Date, *, game: Optional[int] = None, sport: str = "baseball",
+                  division: str = "d1") -> str:
+        """The PEAR game id of a team's game on a date ("2026-04-18" or a date), for box_score() / play_by_play() /
+        game(). On a doubleheader day pass game=1 or 2 (in the order games() lists them); without it a day with two
+        games raises ValueError naming both ids. NotFoundError when the team has no game that day. One API call."""
+        if isinstance(date, _dt.date):
+            date = date.isoformat()
+        where = self._div(sport, division)
+        season = int(str(date)[:4])
+        found = self._for_team(lambda t: self.games(date, team=t, season=season, sport=sport, division=division),
+                               team, where, season, empty=lambda df: df.empty)
+        if found.empty or found.attrs.get("date") not in (None, date) or "game_id" not in found.columns:
+            raise NotFoundError(f'404: No game for "{team}" on {date}. pear.team_schedule("{team}", {season}) lists '
+                                f"its games.", status_code=404)
+        ids = [g for g in found["game_id"] if isinstance(g, str)]
+        if game is not None:
+            if not 1 <= int(game) <= len(ids):
+                raise ValueError(f"{team} has {len(ids)} game(s) on {date}: game={game} is not one of them")
+            return ids[int(game) - 1]
+        if len(ids) != 1:
+            raise ValueError(f"{team} has {len(ids)} games on {date} ({', '.join(ids)}): pass game=1 or game=2")
+        return ids[0]
+
+    def find_player(self, name: str, *, team: Optional[str] = None, season: Optional[int] = None,
+                    sport: str = "baseball", division: str = "d1") -> str:
+        """The PEAR player id of the player called `name` (every word must be in the player's name, any case), for player().
+        With a `team` it looks on that team's roster (`season` default: current), so `division` matters; without
+        one it searches every season and division of the sport. When several players match and none has exactly
+        that name, raises ValueError listing them: add a word, or a team. NotFoundError when none does. One API
+        call. Plus tier."""
+        words = str(name).casefold().split()
+        if team is not None:
+            found = self.roster(team, season, sport=sport, division=division)
+            found = found[found["player"].map(lambda n: all(w in str(n).casefold() for w in words))] if len(found) else found
+            show = [c for c in ("player", "team", "position", "class") if c in found.columns]
+        else:
+            found = self.player_search(name, sport=sport)
+            show = [c for c in ("player", "last_team", "last_season") if c in found.columns]
+        if found.empty:
+            where = f' on the roster of "{team}"' if team else ""
+            raise NotFoundError(f'404: No player matching "{name}"{where}.', status_code=404)
+        exact = found[found["player"].map(lambda n: str(n).casefold() == str(name).casefold())]
+        if len(exact) == 1:
+            found = exact
+        if len(found) != 1:
+            listed = "; ".join(f"{r['player_id']} " + ", ".join(str(r[c]) for c in show)
+                               for r in found.head(10).to_dict("records"))
+            raise ValueError(f'{len(found)} players match "{name}": {listed}. Add a word of the name, or team=.')
+        return found["player_id"].iloc[0]
+
+    @staticmethod
+    def columns(of: Union[None, str, pd.DataFrame, Iterable[str]] = None) -> pd.DataFrame:
+        """What columns mean, as a DataFrame of `column` and `meaning`. Not an API call.
+        - columns(df): every column of a table you fetched, in its order (`meaning` is blank for one with no entry).
+        - columns("era"): every entry whose name or meaning contains the text.
+        - columns(): the whole dictionary.
+        Names that follow a rule are worked out: `x_rank` is the rank of `x`, `p_x` the pitching `x`, `opp_x` the
+        opponent's, `d_x` what the defense allowed."""
+        return _describe(of)
 
     # ------------------------------------------------------------------ history
 
@@ -761,6 +1073,7 @@ class Pear:
             date = date.isoformat()
         return _table(self.get(f"baseball/d1/daily-ratings/{_seg(date)}"), "teams")
 
+    @_many_seasons
     def team_daily_ratings(self, team: str, season: int) -> pd.DataFrame:
         """D1 baseball: one team's finished season day by day, oldest first, with daily_ratings()'s columns and
         `date`. attrs: team, season. Max tier."""
@@ -843,107 +1156,3 @@ class Pear:
                 teams[c] = teams[c] / 100
         out.update(columns=rounds, teams=teams)
         return out
-
-    # ------------------------------------------------------------------ leaving in 2.0.0
-    # Each of these still works and warns. What to use instead is in the warning and in help().
-
-    @_leaving("Use season_totals(): the same table under the name that says what it is.")
-    def team_stats(self, season: Optional[int] = None, *, sport: str = "baseball",
-                   division: str = "d1") -> pd.DataFrame:
-        return self.season_totals(season, sport=sport, division=division)
-
-    @_leaving("Use ratings() or stats(season) with team_schedule(team): the same numbers and games.")
-    def team(self, team: str, *, sport: str = "baseball", division: str = "d1") -> dict:
-        return _frames(self.get(f"{self._div(sport, division)}/team/{_seg(team)}"))
-
-    @_leaving('Use the conference column of ratings() or stats(season): dict(zip(df["team"], df["conference"])).')
-    def team_conferences(self, season: Optional[int] = None, *, sport: str = "baseball",
-                         division: str = "d1") -> Dict[str, str]:
-        return self.get(f"{self._div(sport, division)}/team-conferences", season=season)["team_conferences"]
-
-    @_leaving('Use conference_ratings(season)["conference"], or the conference column of ratings().')
-    def conferences(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> List[str]:
-        return self.get(f"{self._div(sport, division)}/conferences", season=season)["conferences"]
-
-    @_leaving('Use ratings() and keep one conference: df[df["conference"] == "SEC"].')
-    def conference_standings(self, conference: str, *, division: str = "d1") -> pd.DataFrame:
-        return _table(self.get(f"{self._div('baseball', division)}/conference/{_seg(conference)}"), "teams")
-
-    @_leaving("Use stats() for wins, losses and pcr, or projections() for conference records.")
-    def records(self, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
-        records = self.get(f"{self._div(sport, division)}/current-records")["records"]
-        return _tidy(pd.DataFrame.from_dict(records, orient="index").rename_axis("team").reset_index())
-
-    @_leaving('Use the pcr column of ratings(): dict(zip(df["team"], df["pcr"])).')
-    def pcr_ranks(self, *, sport: str = "baseball", division: str = "d1") -> Dict[str, int]:
-        return self.get(f"{self._div(sport, division)}/team-pcrs")["team_pcrs"]
-
-    @_leaving("Use the twitter column of team_info().")
-    def twitter(self, *, division: str = "d1") -> pd.DataFrame:
-        return _table(self.get(f"{self._div('baseball', division)}/twitter"), "teams")
-
-    @_leaving("Use the city and state columns of team_info().")
-    def cities(self) -> pd.DataFrame:
-        return _table(self.get("baseball/d1/cities"), "teams")
-
-    @_leaving("Use coaches(): each coach's row has the head coaching totals and a tenures list.")
-    def coach_tenures(self, coach_id: Optional[str] = None, *, team: Optional[str] = None) -> pd.DataFrame:
-        return _table(self.get("baseball/d1/coach-tenures", coach_id=coach_id, team=team), "tenures")
-
-    @_leaving("Use projections(): the same table plus, on the Pro tier, the season simulation.")
-    def conference_projections(self, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
-        return self.projections(sport=sport, division=division)
-
-    @_leaving("Use projections(): one row per team with the simulation's columns joined on.")
-    def season_projection(self, *, sport: str = "baseball", division: str = "d1") -> dict:
-        return _frames(self.get(f"{self._div(sport, division)}/season-projection"))
-
-    @_leaving("Use history() with no team.")
-    def historical_table(self) -> pd.DataFrame:
-        return self.history()
-
-    @_leaving("Use lookup_fields(); the seasons and scopes are listed in help(pear.lookup).")
-    def lookup_options(self, *, sport: str = "baseball", division: str = "d1") -> dict:
-        return _frames(self.get(f"{self._div(sport, division)}/lookup-options"))
-
-    @_leaving("The games are in schedule() and games(); the field is in tournament_outlook().")
-    def tournament_regionals(self, season: Optional[int] = None) -> dict:
-        return _frames(self.get("baseball/d1/tournament/regionals", season=season))
-
-    @_leaving("A team's numbers are in ratings() and stats(); the field is in tournament_outlook().")
-    def tournament_team(self, team: str, *, sport: str = "baseball", division: str = "d1") -> dict:
-        path = self._only(("baseball/d1", "softball/d1", "baseball/d3"), sport, division)
-        return self.get(f"{path}/tournament/team", team=team)
-
-    @_leaving("Bracket simulations are leaving the client; the projected field stays in tournament_outlook().")
-    def simulate_bracket(self, outlook: Optional[dict] = None, *, seed: Optional[int] = None,
-                         sport: str = "baseball", division: str = "d1") -> dict:
-        path = self._only(("baseball/d1", "softball/d1", "baseball/d3", "baseball/d2"), sport, division)
-        if path == "baseball/d2":
-            body = {"seed": seed}
-        else:
-            outlook = outlook or self.get(f"{path}/tournament/outlook")
-            regionals = outlook["regionals"]
-            if isinstance(regionals, pd.DataFrame):
-                regionals = regionals.to_dict("records")
-            body = {"regionals": regionals, "ratings": outlook["ratings"], "seed": seed}
-        return _frames(self.post(f"{path}/tournament/simulate-bracket", body))
-
-    @_leaving("Bracket simulations are leaving the client; the projected field stays in tournament_outlook().")
-    def d2_simulate_cary(self, teams: List[str], *, seed: Optional[int] = None) -> dict:
-        return _frames(self.post("baseball/d2/tournament/simulate-cary", {"teams": teams, "seed": seed}))
-
-    @_leaving("Bracket simulations are leaving the client; the projected field stays in tournament_outlook().")
-    def naia_simulate_regional(self, seeds: List[str], *, format: str = "5team", seed: Optional[int] = None) -> dict:
-        return _frames(self.post("baseball/naia/tournament/simulate-regional",
-                                 {"seeds": seeds, "format": format, "seed": seed}))
-
-    @_leaving("Bracket simulations are leaving the client; the projected field stays in tournament_outlook().")
-    def naia_simulate_ws(self, teams: Optional[List[str]] = None, *, regional_picks: Optional[dict] = None,
-                         seed: Optional[int] = None, n: Optional[int] = None) -> dict:
-        return _frames(self.post("baseball/naia/tournament/simulate-ws",
-                                 {"regional_picks": regional_picks or {}, "seed": seed, "n": n}))
-
-    @_leaving("Bracket simulations are leaving the client; the projected field stays in tournament_outlook().")
-    def naia_ws_odds(self, teams: List[str]) -> dict:
-        return _frames(self.post("baseball/naia/tournament/ws-champion-odds", {"teams": teams}))

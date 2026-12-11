@@ -2,7 +2,6 @@
     PEAR_API_KEY='...' PEAR_API_URL=http://127.0.0.1:8001 pytest -m live
 Uses 2026 data, so some calls need that season on the server."""
 import os
-import warnings
 
 import pandas as pd
 import pytest
@@ -125,27 +124,6 @@ def test_coaches_and_tournaments(pear):
     probs = pear.conference_tournament_probs("SEC")
     assert frame(probs["teams"])[probs["columns"]].max().max() <= 1
 
-
-def test_methods_leaving_in_2_0_still_work(pear):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", FutureWarning)
-        frame(pear.team_stats(2026), 250)
-        assert isinstance(pear.team("LSU")["team"], dict)
-        assert pear.team_conferences()["LSU"] == "SEC"
-        assert "SEC" in pear.conferences()
-        frame(pear.conference_standings("SEC"))
-        assert isinstance(pear.pcr_ranks()["LSU"], int)
-        frame(pear.twitter(division="d2"), 200)
-        frame(pear.cities(), 300)
-        frame(pear.coach_tenures(team="LSU"), 2)
-        frame(pear.conference_projections(), 250)
-        frame(pear.season_projection(division="d2")["projected_pcr"]["teams"], 100)
-        frame(pear.historical_table(), 5000)
-        assert 2026 in pear.lookup_options()["seasons"]
-        assert pear.simulate_bracket(seed=1)["regional_winners"]
-        assert pear.simulate_bracket(division="d2", seed=1)["regions"]
-        assert pear.tournament_team("LSU")["team"] == "LSU"
-        frame(pear.tournament_regionals(2026)["games"], 100)
 
 
 def test_account(pear):
