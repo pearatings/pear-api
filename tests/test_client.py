@@ -495,6 +495,50 @@ def test_more_endpoints_urls():
     assert list(found.columns) == ["player"]
 
 
+def test_routes_added_in_1_4():
+    import datetime as dt
+    body = {"teams": [{"team": "LSU", "W": 3, "L": 1, "T": 0, "xR": 9.1}], "players": [{"team": "LSU", "p_SO": 9}],
+            "games": [{"game_id": "g", "changes": ["final"]}], "days": [], "as_of": "2027-03-02T00:00:00Z"}
+    pear = client(FakeResponse(body=body))
+    assert pear.changes(dt.date(2027, 3, 1)).attrs["as_of"] == "2027-03-02T00:00:00Z"
+    pear.pregame(2026, sport="softball")
+    teams = pear.team_splits(2026, start=dt.date(2026, 4, 1), conference_games=False, opponent_rank=50)
+    pear.player_splits(2026, side="pitching", site="home", team="LSU", division="d2")
+    pear.times_through_order(2026, team="LSU")
+    pear.returning(sport="softball", division="d3")
+    pear.daily_ratings("2025-04-10", division="d2")
+    pear.team_daily_ratings("LSU", 2025, sport="softball")
+    calls = [(c["url"].removeprefix("http://api.test/v1/"), c["params"]) for c in pear.session.calls]
+    assert calls == [
+        ("baseball/d1/changes", {"since": "2027-03-01"}), ("softball/d1/pregame", {"season": 2026}),
+        ("baseball/d1/splits/teams", {"season": 2026, "start": "2026-04-01", "conference_games": "false", "opponent_rank": 50}),
+        ("baseball/d2/splits/players", {"season": 2026, "site": "home", "team": "LSU", "side": "pitching"}),
+        ("baseball/d1/times-through-order", {"season": 2026, "team": "LSU"}), ("softball/d3/returning", {}),
+        ("baseball/d2/daily-ratings/2025-04-10", {}), ("softball/d1/team/LSU/daily-ratings", {"season": 2025})]
+    assert list(teams.columns) == ["team", "wins", "losses", "ties", "xr"]
+    with pytest.raises(ValueError):
+        pear.player_splits(2026, side="bat")
+
+
+def test_games_of_a_team_s_season_corrects_the_name():
+    def games(call):
+        rows = [{"home_team": "LSU", "away_team": "Rice"}] if call["params"]["team"] == "LSU" else []
+        return {"games": rows}
+    routes = Routes({"baseball/d1/games": games, "baseball/d1/teams": {"teams": ["LSU", "Rice"]}})
+    assert len(client(routes).games(team="lsu", season=2026)) == 1
+    assert routes.paths() == ["baseball/d1/games", "baseball/d1/teams", "baseball/d1/games"]
+
+
+def test_preview_is_nested_with_tables():
+    side = {"team": "LSU", "ratings": {"power_rating": 6.1, "PCR": 2}, "form": None,
+            "recent_starts": [{"player": "A", "outs": 18}]}
+    routes = Routes({"baseball/d1/preview/B1-2027-00001": {"game_id": "B1-2027-00001", "media": [], "home": side, "away": side,
+                                                         "projection": {"home_win_prob": 0.6, "margin": 1.2, "total": 11.0}}})
+    out = client(routes).preview("B1-2027-00001")
+    assert out["home"]["ratings"] == {"rating": 6.1, "pcr": 2} and out["projection"]["margin"] == 1.2
+    assert out["away"]["recent_starts"].loc[0, "outs"] == 18 and out["media"].empty
+
+
 REMOVED = {"team_stats", "team", "team_conferences", "conferences", "conference_standings", "records", "pcr_ranks",
            "twitter", "cities", "coach_tenures", "conference_projections",
            "season_projection", "historical_table", "lookup_options", "tournament_regionals", "tournament_team",

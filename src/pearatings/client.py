@@ -610,13 +610,22 @@ class Pear:
               season: Optional[int] = None, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
         """Games on a date (default: today, or the next day with games) with PEAR's `line`, home_win_prob (0 to
         1) and game quality (`gqi`); `score` once played; `neutral` for a neutral site. Filter by `team` or
-        `conference`. `season` defaults to the date's year. attrs: date, count."""
+        `conference`; with a `season` and no date, that is all of the team's or conference's season. `season`
+        defaults to the date's year. home_win_prob is from the newest ratings: for each game's chance as it stood
+        before the game see pregame(). attrs: date, count."""
         if isinstance(date, _dt.date):
             date = date.isoformat()
         if date and season is None:
             season = int(date[:4])
-        df = _table(self.get(f"{self._div(sport, division)}/games", date=date, team=team, conference=conference,
-                             season=season), "games")
+        where = self._div(sport, division)
+
+        def call(t):
+            return _table(self.get(f"{where}/games", date=date, team=t, conference=conference, season=season), "games")
+        df = call(team)
+        if team and season is not None and date is None:
+            if not len(df) or not (df["home_team"].eq(team) | df["away_team"].eq(team)).any():
+                fixed = self._known(team, where, season)
+                df = call(fixed) if fixed != team else df
         if "location" in df.columns:   # the API's Home / Away here says nothing: home_team and away_team do
             attrs = df.attrs
             df.insert(list(df.columns).index("location"), "neutral", df["location"] == "Neutral")
@@ -628,8 +637,52 @@ class Pear:
     def schedule(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
         """Every game of a season (default: current) in one call, oldest first: game_id (not NAIA), date, time,
         home_team, away_team, neutral, scores once played, PEAR's line (`spread` as a number, `line` as text),
-        home_win_prob, gqi, conference_game, hits and errors. attrs: season, count."""
+        home_win_prob, pregame_win_prob, gqi, conference_game, hits and errors, and `media` (a list of the outlets
+        showing it: outlet, media_type). attrs: season, count.
+
+        pregame_win_prob is the home team's chance going into the game, the one to test predictions on;
+        home_win_prob, spread and line are from the newest ratings, which already count a finished game's result."""
         return _table(self.get(f"{self._div(sport, division)}/schedule", season=season), "games")
+
+    @_many_seasons
+    def pregame(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """Every game of a season (default: current) as PEAR projected it from the ratings both teams took into it,
+        oldest first: game_id, date, home_team, away_team, neutral, home_win_prob (0 to 1), `margin` (projected home
+        runs less away runs) and `total` (both teams' runs). No result is known to it; join schedule() on game_id for
+        the scores. Null for a finished game against a team outside the division. Not NAIA. attrs: season, count.
+        Plus tier."""
+        return _table(self.get(f"{self._div(sport, division)}/pregame", season=season), "games")
+
+    def preview(self, game_id: str) -> dict:
+        """One game before it is played, in one call, by PEAR game id: date, time, neutral, conference_game,
+        finished, `where` (venue, city, state), `media` (a DataFrame), `projection` (home_win_prob, margin, total),
+        and for `home` and `away` a dict each: team, wins, losses, `ratings`, `form`, `factors` and `recent_starts`
+        (a DataFrame: its last 5 starting pitchers and the days since each last pitched: starts made, not a forecast
+        of who pitches). A finished game is shown as it stood that morning, without form and factors. Pro tier."""
+        out = _frames(self.get(f"{_game_path(game_id)}/preview/{_seg(game_id)}"))
+        for side in ("home", "away"):
+            if isinstance(out.get(side), dict):
+                out[side] = {k: _keys(v) if isinstance(v, dict) else v for k, v in out[side].items()}
+        for table in ("media",):
+            if isinstance(out.get(table), list):
+                out[table] = pd.DataFrame()
+        return out
+
+    def changes(self, since: Date, season: Optional[int] = None, *, sport: str = "baseball",
+                division: str = "d1") -> pd.DataFrame:
+        """The games that changed since a date or time (UTC unless it carries an offset), one row per game, oldest
+        change first: game_id, `changes` (a list: added, removed, rescheduled, teams, site, final, score, called_off,
+        box_score), changed_at, and the game as it stood then (date, time, home_team, away_team, neutral, status,
+        home_score, away_score). Not NAIA.
+
+        attrs: as_of (pass it as the next call's `since`), tracked_since (when the log starts) and complete (False
+        when `since` is before that: fetch everything once).
+
+            new = pear.changes(last)
+            last = new.attrs["as_of"]"""
+        if isinstance(since, _dt.date):
+            since = since.isoformat()
+        return _table(self.get(f"{self._div(sport, division)}/changes", since=since, season=season), "games")
 
     def matchup(self, away: str, home: str, *, neutral: bool = False, season: Optional[int] = None,
                 sport: str = "baseball", division: str = "d1") -> dict:
@@ -670,8 +723,9 @@ class Pear:
     def team_game_log(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",
                       division: str = "d1") -> pd.DataFrame:
         """A team's season game by game (default: current): opponent, location, result, team_score, opp_score,
-        pregame win_prob, PEAR's line, gqi, and from play-by-play xr, opp_xr, win_exp (postgame win expectancy)
-        and excitement. attrs: team, season. Pro tier."""
+        pregame_win_prob (its chance going in), win_prob and PEAR's line (from the newest ratings, which count the
+        result), gqi, and from play-by-play xr, opp_xr, win_exp (postgame win expectancy), excitement, game_control
+        and control_plus. season_game_logs() is every team's. attrs: team, season. Pro tier."""
         where = self._div(sport, division)
         return self._for_team(
             lambda t: _table(self.get(f"{where}/team/{_seg(t)}/game-log", season=season), "games",
@@ -784,12 +838,62 @@ class Pear:
         return _table(self.get(f"{sport}/players/search", q=name), "players", {"name": "player"})
 
     @_many_seasons
-    def returning(self, season: Optional[int] = None) -> pd.DataFrame:
-        """D1 baseball: each team's returning production for the coming season (default: current), from its
-        roster: player counts by status, last season's hitting / pitching runs above average of the players it has
+    def returning(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """Each team's returning production for the coming season (default: current), from its roster (D1 baseball
+        since 2015, the other divisions from 2027; not NAIA): player counts by status, last season's hitting / pitching runs above average of the players it has
         (hit_raa, pitch_raa; _ret returners, _tr transfers), the share of at-bats / innings returning (ret_ab,
         ret_ip) or added (added_ab, added_ip), and ranks. attrs: season. Plus tier."""
-        return _table(self.get("baseball/d1/returning", season=season), "teams")
+        return _table(self.get(f"{self._div(sport, division)}/returning", season=season), "teams")
+
+    @_many_seasons
+    def team_splits(self, season: Optional[int] = None, *, start: Optional[Date] = None, end: Optional[Date] = None,
+                    site: Optional[str] = None, conference_games: Optional[bool] = None,
+                    opponent_rank: Optional[int] = None, team: Optional[str] = None, sport: str = "baseball",
+                    division: str = "d1") -> pd.DataFrame:
+        """Every team's totals over only some of a season's games (default: current season): from `start` to `end`,
+        at one `site` ("home", "away", "neutral"), in `conference_games` (True, or False for the others), against
+        teams ranked `opponent_rank` or higher by rating (50: the top 50). Conditions add up. Record (g, wins,
+        losses, ties), runs (r, ra), expected runs (xr, xra over xr_games), the batting line and the opponents'
+        (opp_). Added up from the box scores. Not NAIA. attrs: season, filters, count. Pro tier."""
+        return self._splits("teams", season, start, end, site, conference_games, opponent_rank, team, sport, division)
+
+    @_many_seasons
+    def player_splits(self, season: Optional[int] = None, *, side: str = "hitting", start: Optional[Date] = None,
+                      end: Optional[Date] = None, site: Optional[str] = None, conference_games: Optional[bool] = None,
+                      opponent_rank: Optional[int] = None, team: Optional[str] = None, sport: str = "baseball",
+                      division: str = "d1") -> pd.DataFrame:
+        """Every player's totals over only some of a season's games, with team_splits()' conditions; `side`
+        "hitting" or "pitching" (p_ columns, as players() names them). Added up from the box scores, so with no
+        condition a line can differ a little from players(), the schools' own season totals. Not NAIA. attrs:
+        season, filters, count. Pro tier."""
+        if side not in ("hitting", "pitching"):
+            raise ValueError('side must be "hitting" or "pitching"')
+        return self._splits("players", season, start, end, site, conference_games, opponent_rank, team, sport,
+                            division, side=side)
+
+    def _splits(self, what, season, start, end, site, conference_games, opponent_rank, team, sport, division, **more):
+        where = self._div(sport, division)
+        day = lambda d: d.isoformat() if isinstance(d, _dt.date) else d
+        only = None if conference_games is None else str(bool(conference_games)).lower()
+
+        def call(t):
+            return _table(self.get(f"{where}/splits/{what}", season=season, start=day(start), end=day(end), site=site,
+                                   conference_games=only, opponent_rank=opponent_rank, team=t, **more), what,
+                          {"w": "wins", "l": "losses", "t": "ties"})
+        return call(None) if team is None else self._for_team(call, team, where, season, empty=lambda df: df.empty)
+
+    @_many_seasons
+    def times_through_order(self, season: Optional[int] = None, *, team: Optional[str] = None,
+                            sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """Times through the order by team (default: current season), three rows a `side`: "bat" is its hitters the
+        first, second and third (or later) time they face a game's starting pitcher, "pit" its own starters.
+        `tto` 1 to 3, pa, ab, h, tb, bb (walks and hit batters), sf, k, avg, obp, slg, ops, k_pct, bb_pct and
+        `value` (runs, from the hitting side). Not NAIA. attrs: season, count. Pro tier."""
+        where = self._div(sport, division)
+
+        def call(t):
+            return _table(self.get(f"{where}/times-through-order", season=season, team=t), "teams")
+        return call(None) if team is None else self._for_team(call, team, where, season)
 
     @_many_seasons
     def portal(self, season: Optional[int] = None, *, team: Optional[str] = None) -> pd.DataFrame:
@@ -899,6 +1003,27 @@ class Pear:
         contact, fielders, home_win_prob). A D1 season is about 850,000 plays: a 32 MB download and about 400 MB as
         a DataFrame. Refreshed when the data updates. Not NAIA. attrs: season. Pro tier."""
         return self._season_file(self._div(sport, division), season, "plays")
+
+    @_many_seasons
+    def season_game_logs(self, season: int, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """team_game_log() for every team of a division in one call: a row a team a game, with `team`. Seasons
+        before box scores have the scores and ratings columns only. Not NAIA. attrs: season. Pro tier."""
+        df = self._season_file(self._div(sport, division), season, "game_logs")
+        return df.rename(columns={"venue": "location", "runs": "team_score", "opp_runs": "opp_score"})
+
+    @_many_seasons
+    def season_pitching_outings(self, season: int, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """Every pitching appearance of a division's season in one call: game_id, date, team, player_id, player,
+        role, series_game, pitches, estimated (the count is an estimate), outs, days_rest. Not NAIA. attrs: season.
+        Pro tier."""
+        return self._season_file(self._div(sport, division), season, "outings")
+
+    @_many_seasons
+    def season_fielding(self, season: int, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """Who played where in every game of a division's season, one call, a row a player, position and game:
+        game_id, date, team, player_id, player, pos, started, outs (made while he was there), touches. Not NAIA.
+        attrs: season. Pro tier."""
+        return self._season_file(self._div(sport, division), season, "fielding")
 
     def _season_file(self, where: str, season: int, table: str) -> pd.DataFrame:
         r = self._request("GET", f"{where}/season/{int(season)}/{table}")
@@ -1064,22 +1189,24 @@ class Pear:
         """Past national tournament results by season (not NAIA): season, champion, runner_up, teams, mop."""
         return _table(self.get(f"{self._div(sport, division)}/tournament-history"), "years")
 
-    def daily_ratings(self, date: Date) -> pd.DataFrame:
-        """D1 baseball: every team's `rating`, rqi and `resume_quality`, sos, remsos, pcr and `pcr_score` as they
-        stood on `date`, any day of a finished season since 2016 (no 2020), on the current rating (rqi, sos,
-        remsos, pcr are ranks). A day counts every game before it; a day after no games gives the newest earlier
+    def daily_ratings(self, date: Date, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+        """Every team's `rating`, rqi and `resume_quality`, sos, remsos, pcr and `pcr_score` as they
+        stood on `date`, any day of a finished season on the current rating (rqi, sos, remsos, pcr are ranks):
+        D1 baseball since 1999 (no 2020), D3 baseball since 2022, D2 baseball and softball since 2021, not NAIA. A day counts every game before it; a day after no games gives the newest earlier
         day. attrs: date (of the numbers used), season. Max tier."""
         if isinstance(date, _dt.date):
             date = date.isoformat()
-        return _table(self.get(f"baseball/d1/daily-ratings/{_seg(date)}"), "teams")
+        return _table(self.get(f"{self._div(sport, division)}/daily-ratings/{_seg(date)}"), "teams")
 
     @_many_seasons
-    def team_daily_ratings(self, team: str, season: int) -> pd.DataFrame:
-        """D1 baseball: one team's finished season day by day, oldest first, with daily_ratings()'s columns and
+    def team_daily_ratings(self, team: str, season: int, *, sport: str = "baseball",
+                           division: str = "d1") -> pd.DataFrame:
+        """One team's finished season day by day, oldest first, with daily_ratings()'s columns and
         `date`. attrs: team, season. Max tier."""
+        where = self._div(sport, division)
         return self._for_team(
-            lambda t: _table(self.get(f"baseball/d1/team/{_seg(t)}/daily-ratings", season=season), "days"),
-            team, "baseball/d1", season)
+            lambda t: _table(self.get(f"{where}/team/{_seg(t)}/daily-ratings", season=season), "days"),
+            team, where, season)
 
     # ------------------------------------------------------------------ lookup
 

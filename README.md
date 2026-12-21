@@ -20,7 +20,7 @@ Pick a tier at **https://api.pearatings.com/billing**. Your key is shown once: c
 | Tier | Price | API calls per month | Per minute | Adds |
 |---|---|---|---|---|
 | Free | $0 | 1,000 | 10 | Current ratings, preseason ratings and PEAR team numbers for every season (rating, PCR, RQI, SOS, AdjO / AdjD, ...); teams and team info (conference, colors, city, X account, logos); games and PEAR's lines for any date, a whole season's games in one call, matchups, team schedules; team season totals (D1 baseball from 2008); projected records and conference strength; team and tournament history |
-| Plus | $4.99/month | 10,000 | 60 | Everything in Free, plus ratings on any day of the current season; player leaderboards, rosters, player pages, player search; the projected tournament field; D1 baseball coaches with records and tenures; D1 returning production and transfers; park factors |
+| Plus | $4.99/month | 10,000 | 60 | Everything in Free, plus ratings on any day of the current season; player leaderboards, rosters, player pages, player search; the projected tournament field; D1 baseball coaches with records and tenures; returning production, D1 baseball transfers; pregame projections of every game; park factors |
 | Pro | $9.99/month | 25,000 | 120 | Everything in Plus, plus box scores and play-by-play (single games, a team's whole season or a division's, with in-game win probability, postgame win expectancy, pitcher roles, starting lineups, and each play's event, count and fielders); team pitching usage, lineups and fielding by position; starter, reliever, weekend and midweek staff values; team game logs (xR, win expectancy, Excitement); run expectancy tables; Lookup; the season simulation in `projections()`, rest-of-season win simulations, conference tournament odds |
 | Max | $19.99/month | 75,000 | 120 | Everything in Pro, plus D1 baseball ratings day by day for every finished season since 2016 (rating, RQI, SOS, RemSOS, PCR) |
 
@@ -74,7 +74,7 @@ pear.team_play_by_play("LSU", 2026)                    # every play of a team's 
 
 pear.history("LSU")                                    # one team's end-of-season numbers, every season
 pear.history()                                         # every D1 team's, since 1999
-pear.daily_ratings("2024-04-15")                       # D1 rating, RQI, SOS, RemSOS, PCR that day (Max)
+pear.daily_ratings("2024-04-15")                       # rating, RQI, SOS, RemSOS, PCR that day (Max)
 pear.team_daily_ratings("LSU", 2024)                   # one team's 2024 day by day (Max)
 pear.park_factors(2026)                                # each home park's run effect (Plus)
 pear.head_coaches(2026)                                # D1 baseball head coaches with records (Plus)
@@ -142,10 +142,10 @@ Every column is lowercase with underscores, and the same thing has the same name
 | Area | Methods |
 |---|---|
 | Your account | `account`, `billing_portal`, `calls_left`, `usage` |
-| Teams and ratings | `ratings`, `preseason`, `stats`, `season_totals`, `teams`, `team_info`, `conference_ratings`, `combined_ratings`, `park_factors`, `logo`, `conference_logo` |
-| Projections | `games`, `schedule`, `matchup`, `team_schedule`, `team_game_log`, `projections`, `simulate_wins` |
-| Players | `players`, `roster`, `player`, `player_search`, `returning`, `portal` |
-| Box scores and play-by-play | `box_score`, `play_by_play`, `game`, `team_box_scores`, `team_play_by_play`, `team_games`, `season_box_scores`, `season_play_by_play`, `team_pitching_usage`, `team_lineups`, `team_fielding`, `run_expectancy` |
+| Teams and ratings | `ratings`, `preseason`, `stats`, `season_totals`, `teams`, `team_info`, `conference_ratings`, `combined_ratings`, `park_factors`, `times_through_order`, `logo`, `conference_logo` |
+| Projections | `games`, `schedule`, `pregame`, `preview`, `changes`, `matchup`, `team_schedule`, `team_game_log`, `projections`, `simulate_wins` |
+| Players | `players`, `roster`, `player`, `player_search`, `returning`, `portal`, `team_splits`, `player_splits` |
+| Box scores and play-by-play | `box_score`, `play_by_play`, `game`, `team_box_scores`, `team_play_by_play`, `team_games`, `season_box_scores`, `season_play_by_play`, `season_game_logs`, `season_pitching_outings`, `season_fielding`, `team_pitching_usage`, `team_lineups`, `team_fielding`, `run_expectancy` |
 | History | `history`, `tournament_history`, `daily_ratings`, `team_daily_ratings` |
 | Coaches (D1 baseball) | `coaches`, `head_coaches`, `staffs` |
 | Lookup | `lookup_fields`, `lookup` |
@@ -176,6 +176,28 @@ All errors subclass `pearatings.PearError` and carry `.status_code`:
 `InvalidRequestError` (bad parameters), `RateLimitError` (over your tier's limit; `.retry_after` says how many
 seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` names it: `"plus"`, `"pro"` or
 `"max"`), `APIError` (anything else, e.g. data not available out of season).
+
+## New in 1.4.0
+
+- `pregame(season)`: every game's win chance, margin and total from the ratings both teams took into it. `schedule`
+  and `team_game_log` carry the chance as `pregame_win_prob`. The `home_win_prob`, `win_prob`, `spread` and `line`
+  they already had come from the newest ratings, which count a finished game's result, so don't test predictions on
+  those.
+- `team_splits` and `player_splits`: totals by dates, site, conference games and opponent rank.
+- `preview(game_id)`: projection, ratings, form, team factors and recent starters in one call.
+- `season_game_logs`, `season_pitching_outings`, `season_fielding`: a whole division's season, one call each.
+- `times_through_order`, and `form`, `bats`, `arms` in `stats` (Pro).
+- `changes(since)`: only the games that changed since your last call.
+- `games(team=..., season=...)` without a date gives the team's whole season; `schedule` lists TV and stream outlets
+  in `media`.
+- `returning`, `daily_ratings` and `team_daily_ratings` take `sport` and `division` (not NAIA).
+
+```python
+games = pear.pregame(2026).merge(pear.schedule(2026)[["game_id", "home_score", "away_score"]], on="game_id")
+pear.team_splits(2026, conference_games=True, opponent_rank=50)
+pear.player_splits(2026, side="pitching", start="2026-04-01", team="LSU")
+new = pear.changes("2027-03-01"); last = new.attrs["as_of"]     # pass `last` next time
+```
 
 ## New in 1.3.0
 

@@ -44,6 +44,29 @@ def test_teams_and_ratings(pear):
     assert "team" in frame(pear.park_factors(2025), 250).columns
 
 
+def test_added_in_1_4(pear):
+    pre = frame(pear.pregame(2026), 5000)
+    assert {"home_win_prob", "margin", "total"} <= set(pre.columns)
+    assert len(frame(pear.games(team="lsu", season=2026), 50)) < 80
+    assert {"wins", "xr", "opp_h"} <= set(frame(pear.team_splits(2026, opponent_rank=50), 200).columns)
+    frame(pear.player_splits(2026, side="pitching", team="lsu", start="2026-04-01"), 10)
+    assert len(frame(pear.times_through_order(2026, team="LSU"))) == 6
+    logs = frame(pear.season_game_logs(2026), 15000)
+    log = frame(pear.team_game_log("LSU", 2026))
+    assert set(log.columns) <= set(logs.columns) and (logs["team"] == "LSU").sum() == len(log)
+    frame(pear.season_pitching_outings(2026, sport="softball", division="d3"), 5000)
+    frame(pear.season_fielding(2026, division="d2"), 50000)
+    frame(pear.returning(sport="softball"), 200)
+    frame(pear.daily_ratings("2025-04-10", division="d3"), 200)
+    assert pear.changes("2026-01-01", 2026).attrs["complete"] is False
+    game = pear.preview(log["game_id"].dropna().iloc[30])
+    assert game["finished"] and len(game["home"]["recent_starts"]) and 0 < game["projection"]["home_win_prob"] < 1
+    tables = [pre, logs, pear.team_splits(2026), pear.player_splits(2026), pear.times_through_order(2026),
+              pear.schedule(2026), pear.stats(2026), pear.returning(division="d2")]
+    blank = {c for t in tables for c, m in zip(*pear.columns(t).to_numpy().T) if not m}
+    assert not blank, blank
+
+
 def test_projections(pear):
     games = frame(pear.games("2026-04-18"), 50)
     assert {"home_team", "away_team", "home_win_prob", "line", "gqi", "neutral", "date"} <= set(games.columns)
