@@ -1,6 +1,6 @@
 # pearatings
 
-Python client for the [PEARatings](https://pearatings.com) data API: college baseball (D1, D2, D3, NAIA)
+Python client for the [PEARatings](https://pearatings.com) data API: college baseball (D1, D2, D3, NAIA, JUCO)
 and softball (D1, D2, D3) ratings, projections, player stats, box scores, history and Lookup.
 Tables come back as pandas DataFrames.
 
@@ -19,10 +19,10 @@ Pick a tier at **https://api.pearatings.com/billing**. Your key is shown once: c
 
 | Tier | Price | API calls per month | Per minute | Adds |
 |---|---|---|---|---|
-| Free | $0 | 1,000 | 10 | Current ratings, preseason ratings and PEAR team numbers for every season (rating, PCR, RQI, SOS, AdjO / AdjD, ...); teams and team info (conference, colors, city, X account, logos); games and PEAR's lines for any date, a whole season's games in one call, matchups, team schedules; team season totals (D1 baseball from 2008); projected records and conference strength; team and tournament history |
+| Free | $0 | 1,000 | 10 | Current ratings, preseason ratings and PEAR team numbers for every season (rating, PCR, RQI, SOS, AdjO / AdjD, ...); teams and team info (conference, colors, city, X account, logos); games and PEAR's lines for any date, a whole season's games in one call, matchups, team schedules; team season totals (D1 baseball from 2008); projected records and conference strength; team and tournament history; every division on one rating scale, by season |
 | Plus | $4.99/month | 10,000 | 60 | Everything in Free, plus ratings on any day of the current season; player leaderboards, rosters, player pages, player search; the projected tournament field; D1 baseball coaches with records and tenures; returning production, D1 baseball transfers; pregame projections of every game; park factors |
 | Pro | $9.99/month | 25,000 | 120 | Everything in Plus, plus box scores and play-by-play (single games, a team's whole season or a division's, with in-game win probability, postgame win expectancy, pitcher roles, starting lineups, and each play's event, count and fielders); team pitching usage, lineups and fielding by position; starter, reliever, weekend and midweek staff values; team game logs (xR, win expectancy, Excitement); run expectancy tables; Lookup; the season simulation in `projections()`, rest-of-season win simulations, conference tournament odds |
-| Max | $19.99/month | 75,000 | 120 | Everything in Pro, plus D1 baseball ratings day by day for every finished season since 2016 (rating, RQI, SOS, RemSOS, PCR) |
+| Max | $19.99/month | 75,000 | 120 | Everything in Pro, plus ratings day by day for every finished season: D1 baseball since 1999, every other division since 2021 or 2022 (rating, RQI, SOS, RemSOS, PCR) |
 
 Each method's `help()` names its tier when it needs more than Free. Calling one on a lower tier raises `TierError`.
 
@@ -89,7 +89,7 @@ open("lsu.png", "wb").write(pear.logo("LSU"))
 ```
 
 Every method takes keyword-only `sport` (`"baseball"` default, or `"softball"`) and `division` (`"d1"`
-default, `"d2"`, `"d3"`, `"naia"`) unless it exists for one division only, or takes a game id (its sport and division
+default, `"d2"`, `"d3"`, `"naia"`, `"juco"`; the last two are baseball only) unless it exists for one division only, or takes a game id (its sport and division
 come from the id). Use `help(pear.games)` for any method's details.
 
 ## What comes back
@@ -177,6 +177,38 @@ All errors subclass `pearatings.PearError` and carry `.status_code`:
 seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` names it: `"plus"`, `"pro"` or
 `"max"`), `APIError` (anything else, e.g. data not available out of season).
 
+## New in 1.4.1
+
+- `combined_ratings(season, sport=...)`: every division on one rating scale for any season, baseball since 2022 and
+  now softball too, since 2021. A list of seasons stacks them. With no arguments it is current baseball, as before.
+- **JUCO baseball**: `division="juco"`, the NJCAA's three divisions, the CCCAA and the NWAC in one pool, 2022 on. It is
+  built on final scores: ratings, `stats`, schedules, pregame projections, previews, game logs, matchups, projected
+  records and daily ratings. There are no box scores, players, rosters, season totals or Lookup; those raise
+  `NotFoundError`.
+- **NAIA has everything D2 and D3 have**: box scores, play-by-play, players, rosters, splits, lineups, pitching usage,
+  fielding, park factors, run expectancy, Lookup and daily ratings, 2022 on.
+- Fixed: `schedule` made a pair of columns for every opponent from another division. That opponent is now in four
+  plain columns: `home_other_division`, `home_other_team`, `away_other_division` and `away_other_team`. `games` and the
+  `games` table of `team_games` and `team_box_scores` have the same four.
+- `schedule`, `games`, `team_schedule`, `season_totals` and the box score tables have the same columns in every season
+  and division, empty where a season has nothing for one, so they stack.
+- `team_games` has a `decisions` table (each steal, bunt, intentional walk, pinch hitter and pitching change graded) in place of a column of lists.
+- Dropped copies: `rank` in `preseason` (the same number as `pcr`), `batting_team`, `batting_opponent`, `pitching_team`
+  and `pitching_opponent` in `player`'s games, and the always empty `decision` of a batting `lookup`.
+- `season_totals` has doubles, triples, home runs, sacrifices, strikeouts and hits, walks and hit batters allowed in
+  every division and season since 2021 or 2022. Most seasons had none of them.
+- Fixed: `games(team=...)` and `find_game` found nothing for a team with parentheses in its name, and `find_game`
+  could answer with another team's game when one name is part of the other.
+- Fixed: `team_lineups` failed for a team with a starter whose position is not known.
+- Fixed: `box_score`, `play_by_play`, `game` and `preview` could not find an NAIA game by its id (`B4-...`).
+
+```python
+pear.combined_ratings(2025, sport="softball")
+pear.combined_ratings(range(2022, 2027))                     # five seasons, with a `season` column
+pear.ratings(division="juco")
+pear.box_score(pear.find_game("Lewis-Clark (ID)", "2026-04-18", game=1, division="naia"))
+```
+
 ## New in 1.4.0
 
 - `pregame(season)`: every game's win chance, margin and total from the ratings both teams took into it. `schedule`
@@ -190,7 +222,7 @@ seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` 
 - `changes(since)`: only the games that changed since your last call.
 - `games(team=..., season=...)` without a date gives the team's whole season; `schedule` lists TV and stream outlets
   in `media`.
-- `returning`, `daily_ratings` and `team_daily_ratings` take `sport` and `division` (not NAIA).
+- `returning`, `daily_ratings` and `team_daily_ratings` take `sport` and `division`.
 
 ```python
 games = pear.pregame(2026).merge(pear.schedule(2026)[["game_id", "home_score", "away_score"]], on="game_id")
@@ -226,8 +258,8 @@ pa.groupby(["balls", "strikes"])["event"].agg(pa="size", k=lambda e: (e == "K").
 pa[pa["contact"].notna()].groupby("pitcher")["contact"].value_counts(normalize=True)      # ground / fly mix
 ```
 `pear.columns(plays)` explains every column. The count and pitches are blank where the play
-text prints none: a count is on about 90% of D1 baseball 2026 plate appearances, 70 to 80% in the other
-divisions' 2026 and in D1 baseball back to 2017, about 40% in D2 and 10 to 20% in D3 before 2026.
+text prints none: a count is on about 90% of D1 baseball 2026 plate appearances, 65 to 80% in the other
+divisions' 2026 and in D1 baseball back to 2017, about 40% in D2, 10 to 20% in D3 and under 5% in NAIA before 2026.
 
 **A whole season in one call.** `season_box_scores(2026)` returns every batting line, pitching line, team line
 and starting lineup of a division's season (one call per table), and `season_play_by_play(2026)` every play

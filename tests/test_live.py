@@ -6,7 +6,7 @@ import os
 import pandas as pd
 import pytest
 
-from pearatings import NotFoundError, Pear
+from pearatings import InvalidRequestError, NotFoundError, Pear
 
 pytestmark = [pytest.mark.live,
               pytest.mark.skipif(not (os.environ.get("PEAR_API_KEY") and os.environ.get("PEAR_API_URL")),
@@ -35,7 +35,12 @@ def test_teams_and_ratings(pear):
     frame(pear.stats(2026, sport="baseball", division="naia"))
     assert "k_bb" in frame(pear.season_totals(2026), 250).columns
     assert "LSU" in pear.teams()
-    assert list(frame(pear.combined_ratings(), 1000).columns) == ["team", "calibrated_rating", "division"]
+    both = frame(pear.combined_ratings(), 1600)
+    assert list(both.columns) == ["team", "calibrated_rating", "division"]
+    assert set(both["division"]) == {"D1", "D2", "D3", "NAIA", "JUCO"}
+    assert set(frame(pear.combined_ratings([2021, 2025], sport="softball"), 1800)["season"]) == {2021, 2025}
+    with pytest.raises(InvalidRequestError):
+        pear.combined_ratings(2021)
     assert pear.logo("lsu").startswith(b"\x89PNG")
     assert pear.logo("Oklahoma", sport="softball", variant="dark").startswith(b"\x89PNG")
     assert pear.conference_logo("SEC").startswith(b"\x89PNG")
@@ -67,12 +72,69 @@ def test_added_in_1_4(pear):
     assert not blank, blank
 
 
+def test_naia_has_what_d3_has(pear):
+    at = {"division": "naia"}
+    game_id = pear.team_schedule("Lewis-Clark (ID)", 2026, **at)["game_id"].dropna().iloc[20]
+    assert game_id.startswith("B4-") and len(frame(pear.box_score(game_id)["batting"])) > 15
+    frame(pear.play_by_play(game_id), 30)
+    assert set(pear.game(game_id)) >= {"game", "batting", "pitching", "plays"} and pear.preview(game_id)["finished"]
+    for call in (pear.team_lineups, pear.team_pitching_usage, pear.team_box_scores, pear.team_games):
+        frame(call("Lewis-Clark (ID)", 2026, **at)["games"], 30)
+    for call in (pear.team_fielding, pear.team_play_by_play, pear.team_game_log, pear.roster):
+        frame(call("Lewis-Clark (ID)", 2026, **at), 10)
+    frame(pear.team_daily_ratings("Lewis-Clark (ID)", 2025, **at), 50)
+    tables = {"ratings": frame(pear.ratings(**at), 150), "stats": frame(pear.stats(2026, **at), 150)}
+    for call in (pear.season_totals, pear.schedule, pear.pregame, pear.players, pear.team_splits, pear.player_splits,
+                 pear.times_through_order, pear.park_factors, pear.run_expectancy, pear.season_game_logs,
+                 pear.season_pitching_outings, pear.season_fielding, pear.conference_ratings):
+        tables[call.__name__] = frame(call(2026, **at), 15)
+    frame(pear.returning(**at), 50)
+    frame(pear.daily_ratings("2026-04-10", **at), 150)
+    frame(pear.lookup_fields(**at), 20)
+    frame(pear.lookup(2026, conditions=[{"kind": "team", "field": "R", "op": ">=", "value": 20, "scope": "either"}], **at))
+    frame(pear.tournament_history(**at))
+    assert pear.tournament_outlook(**at)
+    blank = {(n, c) for n, t in tables.items() for c, m in zip(*pear.columns(t).to_numpy().T) if not m}
+    assert not blank, blank
+
+
+def test_juco_is_built_on_final_scores(pear):
+    at = {"division": "juco"}
+    team = "Johnson County"
+    assert frame(pear.ratings(**at), 400)["group"].notna().all()
+    tables = [frame(call(2026, **at), 50) for call in (pear.stats, pear.preseason, pear.schedule, pear.pregame,
+                                                       pear.season_game_logs, pear.conference_ratings)]
+    for table in (frame(pear.pregame(**at), 5000), frame(pear.pregame(2026, **at))):
+        assert table["home_win_prob"].notna().mean() > 0.8
+    assert frame(pear.team_info(**at), 400)["twitter"].isna().all()
+    log = frame(pear.team_game_log(team, 2026, **at), 40)
+    game = pear.preview(log["game_id"].dropna().iloc[20])
+    assert game["game_id"].startswith("B5-") and game["finished"] and 0 < game["projection"]["home_win_prob"] < 1
+    for table in (pear.team_schedule(team, 2026, **at), pear.history(team, **at), pear.team_daily_ratings(team, 2025, **at),
+                  pear.daily_ratings("2026-04-10", **at), pear.projections(**at), pear.games("2026-04-10", **at)):
+        frame(table)
+    assert 0 < pear.matchup(team, "McLennan", **at)["home_win_prob"] < 1
+    assert pear.simulate_wins(team, **at)["expected_wins"] > 10
+    assert pear.changes("2026-01-01", **at).attrs["as_of"] and pear.logo(team, **at).startswith(b"\x89PNG")
+    for call in (pear.season_totals, pear.players, pear.team_splits, pear.park_factors, pear.run_expectancy,
+                 pear.times_through_order, pear.season_play_by_play, pear.season_fielding):
+        with pytest.raises(NotFoundError, match="final scores"):
+            call(2026, **at)
+    with pytest.raises(NotFoundError, match="final scores"):
+        pear.box_score(log["game_id"].dropna().iloc[0])
+    with pytest.raises(NotFoundError, match="final scores"):
+        pear.team_lineups(team, 2026, **at)
+    blank = {c for t in tables for c, m in zip(*pear.columns(t).to_numpy().T) if not m}
+    assert not blank, blank
+
+
 def test_projections(pear):
     games = frame(pear.games("2026-04-18"), 50)
     assert {"home_team", "away_team", "home_win_prob", "line", "gqi", "neutral", "date"} <= set(games.columns)
     assert games["home_win_prob"].between(0, 1).all()
     frame(pear.games(conference="SEC"), 0)
-    assert {"spread", "line", "conference_game"} <= set(frame(pear.schedule(2026), 5000).columns)
+    season = frame(pear.schedule(2026), 5000)
+    assert {"spread", "line", "conference_game", "home_other_division"} <= set(season.columns) and len(season.columns) < 30
     m = pear.matchup("lsu", "Florida")
     assert 0 < m["home_win_prob"] < 1 and abs(m["home_win_prob"] + m["away_win_prob"] - 1) < 0.001
     schedule = frame(pear.team_schedule("LSU", 2026), 50)
@@ -109,7 +171,7 @@ def test_box_scores(pear):
     box = pear.box_score(game_id)
     assert box["game"]["home"]["team"] and len(frame(box["batting"])) > 15
     assert "home_win_prob" in frame(pear.play_by_play(game_id), 40).columns
-    assert set(pear.game(game_id)) == {"game", "batting", "pitching", "teams", "plays"}
+    assert set(pear.game(game_id)) == {"game", "batting", "pitching", "teams", "lineups", "plays"}
     season = pear.team_box_scores("LSU", 2026)
     assert {"home_team", "home_score"} <= set(frame(season["games"], 50).columns)
     frame(pear.team_play_by_play("LSU", 2026), 3000)

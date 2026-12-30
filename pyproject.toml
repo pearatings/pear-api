@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "PEARatings", email = "pearatings@gmail.com" }]
-keywords = ["college baseball", "college softball", "ratings", "sports analytics", "api", "ncaa", "naia"]
+keywords = ["college baseball", "college softball", "ratings", "sports analytics", "api", "ncaa", "naia", "juco"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",

@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from pearatings import APIError, AuthenticationError, NotFoundError, Pear, PearError, RateLimitError, TierError
-from pearatings.client import _name
+from pearatings.client import _DECISION_COLUMNS, _FULL_GAME_COLUMNS, _SCHEDULE_COLUMNS, _box_tables, _name
 
 
 class FakeResponse:
@@ -87,7 +87,7 @@ def test_table_has_one_set_of_names_and_iso_dates():
     games = client(FakeResponse(body={"games": [{"Date": "2026-04-18", "PEAR": "LSU -1.2", "GQI": 9.1,
                                                  "Location": "Neutral", "home_win_prob": 0.6}],
                                       "date": "April 18th, 2026"})).games("2026-04-18")
-    assert games.iloc[0].to_dict() == {"date": "2026-04-18", "line": "LSU -1.2", "gqi": 9.1, "neutral": True,
+    assert games.iloc[0].dropna().to_dict() == {"date": "2026-04-18", "line": "LSU -1.2", "gqi": 9.1, "neutral": True,
                                        "home_win_prob": 0.6}
     assert games.attrs["date"] == "2026-04-18"
 
@@ -109,7 +109,7 @@ def test_team_schedule_is_one_table():
                           "opponent_tsr": 218, "is_conference_game": False}]}
     pear = client(FakeResponse(body=body))
     df = pear.team_schedule("LSU", 2026)
-    assert df.iloc[0].to_dict() == {"date": "2026-02-13", "location": "home", "line": "LSU -7.8", "gqi": 5.2,
+    assert df.iloc[0].dropna().to_dict() == {"date": "2026-02-13", "location": "home", "line": "LSU -7.8", "gqi": 5.2,
                                     "opponent_rating_rank": 218, "conference_game": False}
     assert df.attrs == {"team": "LSU", "date": "2026-06-23"}
     assert pear.session.calls[0]["json"] == {"team_name": "LSU", "season": 2026}
@@ -213,6 +213,8 @@ def test_bad_division_fails_before_any_request():
     pear = client(FakeResponse(body={}))
     with pytest.raises(ValueError):
         pear.ratings(sport="softball", division="naia")
+    with pytest.raises(ValueError):
+        pear.ratings(sport="softball", division="juco")
     with pytest.raises(ValueError):
         pear.history(division="d2")   # every team at once is D1 only
     assert pear.session.calls == []
@@ -520,6 +522,59 @@ def test_routes_added_in_1_4():
         pear.player_splits(2026, side="bat")
 
 
+def test_combined_ratings_by_season_and_sport():
+    pear = client(FakeResponse(body=[{"Team": "LSU", "Calibrated_Rating": 7.1, "Division": "D1"}]))
+    assert list(pear.combined_ratings().columns) == ["team", "calibrated_rating", "division"]
+    both = pear.combined_ratings([2024, 2025], sport="softball")
+    calls = [(c["url"].removeprefix("http://api.test/v1/"), c["params"]) for c in pear.session.calls]
+    assert calls == [("baseball/combined-ratings", {}), ("softball/combined-ratings", {"season": 2024}),
+                     ("softball/combined-ratings", {"season": 2025})]
+    assert both["season"].tolist() == [2024, 2025]
+    with pytest.raises(ValueError):
+        pear.combined_ratings(sport="football")
+
+
+def test_schedule_has_the_same_flat_columns_every_season():
+    linked = {"Tampa": {"division": "d2", "team": "Tampa"}}
+    rows = [{"game_id": "a", "home_team": "LSU", "away_team": "Tulane", "time": "6:00 PM CT", "other_divisions": None},
+            {"game_id": "b", "home_team": "Tampa", "away_team": "Florida", "time": None, "other_divisions": linked}]
+    df = client(FakeResponse(body={"season": 2026, "games": rows})).schedule(2026)
+    old = client(FakeResponse(body={"season": 2022, "games": [{"game_id": "c", "home_team": "LSU"}]})).schedule(2022)
+    assert tuple(df.columns) == tuple(old.columns) == _SCHEDULE_COLUMNS
+    assert df["home_other_division"].fillna("").tolist() == ["", "d2"] and df["home_other_team"].fillna("").tolist() == ["", "Tampa"]
+    assert df["away_other_team"].isna().all() and df["home_team"].tolist() == ["LSU", "Tampa"]
+
+
+def test_box_game_rows_have_the_same_flat_columns():
+    side = {"team": "LSU", "score": 3, "other_division": None}
+    bare = {"game_id": "a", "home": side, "away": side, "where": None, "expected": None, "excitement": None, "decisions": None}
+    full = {"game_id": "b", "home": dict(side, other_division={"division": "d3", "team": "X"}), "away": side,
+            "where": {"venue": "Box"}, "expected": {"home": {"xR": 2.0}}, "excitement": {"value": 1.0},
+            "decisions": {"plays": [{"seq": 5, "kind": "STEAL"}], "total": {"home": 0.1, "away": 0.0}}}
+    one, two = (_box_tables(g, _FULL_GAME_COLUMNS)["games"] for g in ([bare], [bare, full]))
+    assert tuple(one.columns) == tuple(two.columns) == _FULL_GAME_COLUMNS
+    assert two["home_other_division"].fillna("").tolist() == ["", "d3"] and two["expected_home_xr"].tolist()[1] == 2.0
+    calls = _box_tables([full])["decisions"]
+    assert list(calls.columns) == list(_DECISION_COLUMNS) and calls.loc[0, ["seq", "kind", "game_id"]].tolist() == [5, "STEAL", "b"]
+
+
+@pytest.mark.parametrize("game_id,where", [("B1-2026-00001", "baseball/d1"), ("B3-2026-00001", "baseball/d3"),
+                                           ("B4-2026-00001", "baseball/naia"), ("B5-2026-00001", "baseball/juco"),
+                                           ("S3-2026-00001", "softball/d3")])
+def test_a_game_id_names_its_division(game_id, where):
+    pear = client(FakeResponse(body=dict(GAME, game_id=game_id)))
+    pear.box_score(game_id)
+    assert pear.session.calls[0]["url"] == f"http://api.test/v1/{where}/box-score/{game_id}"
+
+
+def test_a_game_id_of_no_division_fails_before_any_request():
+    pear = client(FakeResponse(body=GAME))
+    for game_id in ("B0-2026-00001", "B6-2026-00001", "S4-2026-00001"):
+        with pytest.raises(ValueError):
+            pear.box_score(game_id)
+    assert pear.session.calls == []
+
+
 def test_games_of_a_team_s_season_corrects_the_name():
     def games(call):
         rows = [{"home_team": "LSU", "away_team": "Rice"}] if call["params"]["team"] == "LSU" else []
@@ -664,6 +719,13 @@ def test_a_season_file_is_read_as_the_game_tables_are():
     assert tables["pitching"].loc[0, "player_id"] == "P00000003" and len(routes.calls) == 2
     with pytest.raises(ValueError, match="season_play_by_play"):
         pear.season_box_scores(2026, tables=["plays"])
+
+
+def test_find_game_is_not_another_teams_with_a_longer_name():
+    rows = [{"home_team": "Union (KY)", "away_team": "Bryan", "game_id": "B4-2026-00001"},
+            {"home_team": "Reinhardt", "away_team": "Union", "game_id": "B4-2026-00002"}]
+    pear = client(FakeResponse(body={"games": rows, "date": "2026-04-18"}))
+    assert pear.find_game("union", "2026-04-18", division="naia") == "B4-2026-00002"
 
 
 def test_find_game_and_find_player():
