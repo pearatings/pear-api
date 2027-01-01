@@ -1,7 +1,9 @@
 # pearatings
 
 Python client for the [PEARatings](https://pearatings.com) data API: college baseball (D1, D2, D3, NAIA, JUCO)
-and softball (D1, D2, D3) ratings, projections, player stats, box scores, history and Lookup.
+and softball (D1, D2, D3) ratings, projections, player stats, box scores, history and Lookup, and the ratings and
+schedules with PEAR's projections for football (FBS, FCS), men's and women's basketball and women's volleyball (D1,
+D2, D3).
 Tables come back as pandas DataFrames.
 
 Full documentation: **https://pearatings.com/api-docs** (every function with its parameters and examples:
@@ -176,6 +178,32 @@ All errors subclass `pearatings.PearError` and carry `.status_code`:
 `InvalidRequestError` (bad parameters), `RateLimitError` (over your tier's limit; `.retry_after` says how many
 seconds to wait), `TierError` (the method needs a higher tier; `.required_tier` names it: `"plus"`, `"pro"` or
 `"max"`), `APIError` (anything else, e.g. data not available out of season).
+
+## New in 1.5.0
+
+- **Football, men's and women's basketball and women's volleyball**: `sport="football"` (`division="fbs"` or `"fcs"`),
+  `"mens-basketball"`, `"womens-basketball"` and `"womens-volleyball"` (`"d1"`, `"d2"`, `"d3"`). These sports have
+  PEAR's ratings (volleyball's with its killshot numbers) and its schedule numbers, all on the Free tier: `ratings`, `preseason`, `teams`, `conference_ratings`,
+  `logo`, `conference_logo`, `games`, `schedule`, `changes`, `matchup` and `team_schedule`. Nothing else of them is in
+  the API (no box scores, players or team stats).
+- **The projection going into every game.** Their `schedule`, `games` and `team_schedule` carry `pregame_win_prob`,
+  `pregame_margin` and `pregame_total`: for a finished game, PEAR's numbers from the ratings both teams took into it,
+  the ones to grade predictions on. `home_win_prob`, `margin`, `total` and `line` beside them come from the newest
+  ratings, which already count the result. Football's going-in numbers start in 2026.
+- `ratings(season=...)` gives a past season's final ratings in these sports, and `ratings(week=...)` football's ratings
+  as of a week; `games(week=...)` is a football week (0 is the postseason).
+- `conference_logo` takes `sport` and `division`, for the sports whose logos are their own.
+- `pear.columns()` knows the new columns. The same thing keeps one name: `rating`, `preseason_rating`, `rtsr`, `rwab`,
+  `game_control`, `control_plus`, `conf_wins`, `projected_wins`.
+
+```python
+pear.ratings(sport="football", division="fbs")
+pear.ratings(sport="mens-basketball", season=2025)
+games = pear.schedule(sport="womens-basketball", division="d2")
+done = games[games["status"] == "final"].dropna(subset=["pregame_win_prob"])
+((done["pregame_win_prob"] > 0.5) == (done["home_score"] > done["away_score"])).mean()   # how often the favorite won
+pear.matchup("Texas", "Nebraska", sport="womens-volleyball")
+```
 
 ## New in 1.4.1
 

@@ -13,11 +13,13 @@ COLUMNS = {
     "team": "Team name, spelled as pear.teams() lists it.",
     "conference": "The team's conference.",
     "season": "Season, the year it is played in.",
-    "division": "Division: D1, D2, D3, NAIA or JUCO.",
+    "division": 'Division: D1, D2, D3, NAIA or JUCO. Football: FBS or FCS.',
     "date": "Date, YYYY-MM-DD.",
-    "time": "Start time as the school lists it, when it does.",
+    "time": 'Start time as the school lists it, when it does. Football and basketball: the start in UTC.',
     "game_id": "PEAR game id (\"B1-2026-08361\": sport letter, division number, season, number). Pass it to "
-               "box_score(), play_by_play() or game(). JUCO games have no box score.",
+               "box_score(), play_by_play() or game(). JUCO games have no box score. Football ids are numbers "
+               "(\"401856766\"), basketball's start with M or W (\"M2700001\") and volleyball's with V; those sports have"
+               " no box score in the API.",
     "player_id": "PEAR player id (\"P00012345\"), the same in every season and on every team. Pass it to player().",
     "player": "The player's name.",
     "first_name": "First name.",
@@ -43,8 +45,9 @@ COLUMNS = {
     "logo": "The path of the team's logo; pear.logo(team) returns the image.",
 
     # ratings and resume
-    "rating": "Team Strength Rating (TSR), in runs. The division's average team is 0, and the gap between two "
-              "teams' ratings is the expected margin on a neutral field.",
+    "rating": "Team Strength Rating (TSR), in runs. The division's average team is 0, and the gap between two teams' "
+              "ratings is the expected margin on a neutral field. Football: points. Basketball: points per 100 "
+              "possessions. Volleyball: points per set.",
     "rating_rank": "Rank by rating in the division (1 is best).",
     "calibrated_rating": "The rating on D1's scale, so teams of different divisions can be compared.",
     "pcr": "PEAR's Composite Ranking: the rank of the team's resume (1 is best), from who it played and who it "
@@ -62,7 +65,9 @@ COLUMNS = {
     "conf_wins": "Conference wins.",
     "conf_losses": "Conference losses.",
     "sos": "Strength of schedule rank (1 is the hardest). In history() without a team it is the value "
-           "`avg_expected_wins`.",
+           "`avg_expected_wins`. Football, basketball and volleyball: the value itself, with `sos_rank` its rank. "
+           "Football: the wins the #12 team would be expected to have against the schedule, over 12 games (lower is "
+           "harder). Basketball and volleyball: the average rating of the opponents (higher is harder).",
     "avg_expected_wins": "The share of its games an average team would be expected to win against this schedule: "
                          "lower is harder. `sos` ranks it.",
     "ncsos": "Non-conference strength of schedule rank (1 is the hardest).",
@@ -75,20 +80,85 @@ COLUMNS = {
            "schedule (1 is best).",
     "wins_above_bubble": "Wins above what a bubble team would be expected to have against the same schedule (WAB).",
     "wab": "Wins above bubble: wins above what a bubble team would be expected to have against the same schedule.",
-    "q1": "Record in Quadrant 1 games (the toughest: by the opponent's PCR rank and the site).",
+    "q1": "Record in Quadrant 1 games (the toughest: by the opponent's PCR rank and the site). Basketball: by the "
+          "opponent's rating rank and the site.",
     "q2": "Record in Quadrant 2 games.",
     "q3": "Record in Quadrant 3 games.",
     "q4": "Record in Quadrant 4 games (the easiest).",
     "rpi": "RPI rank (the NCAA's formula; PEAR uses it in no rating).",
     "wpoe_pct": "Winning percentage above what the team's rating expected against its schedule.",
     "adjo": "Adjusted offense: the runs per game (9 innings; 7 in softball) the offense scores against an average "
-            "team of the division at a neutral park, adjusted for the opponents faced. Higher is better.",
+            "team of the division at a neutral park, adjusted for the opponents faced. Higher is better. Basketball: "
+            "the points per 100 possessions the offense scores against an average team. Volleyball: the offense's "
+            "part of the rating, in points per set.",
     "adjd": "Adjusted defense: the runs per game the pitching and defense allow against an average team of the "
-            "division at a neutral park, adjusted for the opponents faced. Lower is better.",
+            "division at a neutral park, adjusted for the opponents faced. Lower is better. Basketball: the points "
+            "per 100 possessions the defense allows an average team (lower is better). Volleyball: the defense's part"
+            " of the rating, in points per set (higher is better).",
     "oppadjo": "The average AdjO of the opponents the team has played.",
     "oppadjd": "The average AdjD of the opponents the team has played.",
     "rank": "The row's place in its table's order (players(): by the sort you asked for; conference_ratings(): by "
             "strength; preseason(): by rating).",
+
+    # football, basketball and volleyball
+    "offensive_rating": "Football: the points the offense is expected to score against an average team.",
+    "defensive_rating": "Football: the points the defense is expected to allow an average team (lower is better).",
+    "preseason_rating": "The rating the season started from.",
+    "preseason_adjo": "The AdjO the season started from.",
+    "preseason_adjd": "The AdjD the season started from.",
+    "preseason_offense": "The offense's part of the preseason rating (football: points; basketball: points per 100 "
+                         "possessions above the division's average). Higher is better.",
+    "preseason_defense": "The defense's part of the preseason rating, on the same scale as preseason_offense. Higher "
+                         "is better.",
+    "rtsr": "Raw Team Strength Rating (rTSR): the rating from this season's games alone, with no preseason in it.",
+    "rwab": "Raw Wins Above Bubble (rWAB): wins minus the wins a bubble team would expect from the same games, with "
+            "each game's chance from the two teams' rTSRs and the site.",
+    "rq": "Resume Quality as a value: the team's results less what a bubble team would be expected to do in the same "
+          "games, per game. `rqi` ranks it.",
+    "win_loss": "The Win/Loss rating: the team's record weighed by the records of the teams it played. Half of PCR's "
+                "score with Resume Quality.",
+    "tempo": "Basketball: the possessions the team would have in a 40-minute game against an average team.",
+    "o_efg": "Basketball offense: effective field goal percentage (a made three counts as one and a half makes).",
+    "o_tov": "Basketball offense: turnovers per 100 possessions (lower is better).",
+    "o_orb": "Basketball offense: the share of its own misses the team rebounds.",
+    "o_ftr": "Basketball offense: free throws attempted per 100 field goal attempts.",
+    "d_efg": "Basketball defense: the effective field goal percentage it allows (lower is better).",
+    "d_tov": "Basketball defense: the turnovers it forces per 100 possessions (higher is better).",
+    "d_orb": "Basketball defense: the share of their own misses opponents rebound (lower is better).",
+    "d_ftr": "Basketball defense: the free throws opponents attempt per 100 field goal attempts (lower is better).",
+    "o_xpts": "Basketball: expected points per 100 possessions from the kinds of shots the team took.",
+    "d_xpts": "Basketball: expected points per 100 possessions from the shots the team allowed (lower is better).",
+    "net_xpts": "Basketball: o_xpts less d_xpts.",
+    "xpts_games": "Basketball: the games expected points are counted over (those with play-by-play).",
+    "game_control_games": "The games Game Control is averaged over.",
+    "adj_sideout_pct": "Volleyball: the share of rallies the team would win receiving serve against an average serving "
+                       "team. AdjO as a percentage.",
+    "adj_opp_sideout_pct": "Volleyball: the share of rallies an average team would win receiving the team's serve "
+                           "(lower is better). AdjD as a percentage.",
+    "killshot_sets": "Volleyball: the sets killshots are counted over (those with every rally known).",
+    "killshots_set": "Volleyball: killshots per set.",
+    "conceded_set": "Volleyball: killshots conceded per set.",
+    "killshot_ratio": "Volleyball: killshots for each one conceded; 1.0 is even.",
+    "killshot_set_pct": "Volleyball: the percent of sets in which the team had a killshot.",
+    "conceded_set_pct": "Volleyball: the percent of sets in which the team conceded a killshot.",
+    "first_w": "Volleyball: sets won when the team had the set's first killshot.",
+    "first_l": "Volleyball: sets lost when the team had the set's first killshot.",
+    "opp_first_w": "Volleyball: sets won when the opponent had the set's first killshot.",
+    "opp_first_l": "Volleyball: sets lost when the opponent had the set's first killshot.",
+    "none_w": "Volleyball: sets won with no killshot by either team.",
+    "none_l": "Volleyball: sets lost with no killshot by either team.",
+    "first_killshot_win_pct": "Volleyball: the percent of sets the team won when it had the set's first killshot.",
+    "sets_won": "Volleyball: sets won.",
+    "sets_lost": "Volleyball: sets lost.",
+    "set_scores": "Volleyball: each set's points, [home, away] (team_schedule(): [team, opponent]).",
+    "set_score_probs": "Volleyball: the chance of each set score, home sets first: 3-0, 3-1, 3-2, 2-3, 1-3, 0-3.",
+    "week": "Football: the week of the season; empty for a postseason game.",
+    "postseason": "Football: True for a bowl or playoff game.",
+    "pregame_margin": "The home team's projected margin going into the game, from the ratings both teams took into it "
+                      "(a team's own in team_schedule()). For a game to come it is today's.",
+    "opponent_score": "The opponent's score: points in football and basketball, sets won in volleyball.",
+    "home_pts": "The home team's projected points.",
+    "away_pts": "The away team's projected points.",
 
     # games and projections
     "line": "PEAR's line as text, favorite first: \"LSU -1.20\".",
@@ -102,19 +172,27 @@ COLUMNS = {
                 "result: pregame_win_prob is the chance going in.",
     "pregame_win_prob": "The chance to win going into the game, from the ratings both teams took into it, 0 to 1: the "
                         "home team's in schedule(), the team's own in a game log.",
-    "margin": "Projected home runs less away runs, from the ratings going in.",
-    "total": "Projected runs of both teams together, from the ratings going in.",
+    "margin": "Projected home runs less away runs, from the ratings going in. In football, basketball and "
+              "volleyball's game tables: the home team's projected margin from the newest ratings (a team's own in "
+              "team_schedule()), in points (volleyball: points per set); `pregame_margin` is the one going into the "
+              "game.",
+    "total": "Projected runs of both teams together, from the ratings going in. In football, basketball and "
+             "volleyball's game tables: both teams' projected points from the newest ratings; `pregame_total` is the "
+             "one going into the game.",
     "media": "The TV and stream outlets showing the game: a list of outlet and media_type.",
-    "home_other_division": "The division the home team is a member of when it is not this one (d1, d2, ...), else empty.",
+    "home_other_division": "The division the home team is a member of when it is not this one (d1, d2, ...), else "
+                           "empty.",
     "home_other_team": "The home team's name in that other division, else empty.",
-    "away_other_division": "The division the away team is a member of when it is not this one (d1, d2, ...), else empty.",
+    "away_other_division": "The division the away team is a member of when it is not this one (d1, d2, ...), else "
+                           "empty.",
     "away_other_team": "The away team's name in that other division, else empty.",
     "outlet": "TV channel or stream.",
     "media_type": "Kind of outlet: tv, stream or radio.",
     "changes": "What changed about the game: added, removed, rescheduled, teams, site, final, score, called_off, "
                "box_score.",
     "changed_at": "When the change reached the API, UTC.",
-    "form": "Form: the last 10 games' expected-run margin per game against what the ratings expected.",
+    "form": "Form: the last 10 games' expected-run margin per game against what the ratings expected. Basketball and "
+            "volleyball: the same over the last 10 games, in the rating's units.",
     "bats": "Form's offense half: expected runs scored per game above what the ratings expected, last 10 games.",
     "arms": "Form's pitching and defense half, last 10 games; higher is better.",
     "tto": "Time through the order: 1, 2, or 3 for the third time and later.",
@@ -125,9 +203,10 @@ COLUMNS = {
     "days_since_last_outing": "Days from the pitcher's last outing to this game.",
     "score": "The final score as text, once played.",
     "result": "The result from this team's side: W or L (team_schedule(): with the score).",
-    "team_score": "Runs this team scored.",
+    "team_score": 'Runs this team scored. Points in football and basketball, sets won in volleyball.',
     "opp_score": "Runs the opponent scored.",
-    "home_score": "The home team's runs. On a play: the home team's runs after it.",
+    "home_score": "The home team's runs. On a play: the home team's runs after it. Points in football and basketball,"
+                  " sets won in volleyball.",
     "away_score": "The away team's runs. On a play: the away team's runs after it.",
     "innings": "Innings played (a team's line: its runs inning by inning; a fielder: innings at the position, 20.2 "
                "is 20 innings and two outs).",
@@ -186,8 +265,9 @@ COLUMNS = {
             "neutral park, with the quality of the teams that played there taken out.",
 
     # killshots, staff, lineups, team factors
-    "killshots": "Killshots: innings in which the team scored two or more runs and its opponent did not score.",
-    "conceded": "Killshots the team's opponents had against it.",
+    "killshots": "Killshots: innings in which the team scored two or more runs and its opponent did not score. "
+                 "Volleyball: runs of five or more straight points inside a set (a longer run counts once).",
+    "conceded": "Killshots the team's opponents had against it (volleyball: runs of five straight points allowed).",
     "kshot_ratio": "Killshots divided by killshots conceded.",
     "killshotpg": "Killshots per game.",
     "concededpg": "Killshots conceded per game.",
@@ -240,7 +320,8 @@ COLUMNS = {
     "previous_school": "The player's previous school.",
     "major": "Major.",
     "status": "How the player got onto next season's roster (returning, transfer, freshman or outside_d1); a game's "
-              "status in changes() (scheduled, final, canceled, postponed or removed).",
+              "status in changes() (scheduled, final, canceled, postponed or removed). In football, basketball and "
+              "volleyball's schedule(), games() and team_schedule(): final, scheduled, canceled or postponed.",
     "last_team": "The player's last team.",
     "last_season": "The player's last season (coaches(): the coach's last season on a D1 staff).",
     "source": "Where the numbers come from: the school's official season stats, or PEAR's box scores (a team "
@@ -289,7 +370,8 @@ COLUMNS = {
     "re24": "Runs above average by run expectancy: the change in expected runs over the player's plate appearances, added "
             "up.",
     "wre24": "RE24 with each plate appearance's value adjusted for the opposing team, player and park.",
-    "wpa": "Win probability added: how much the player's plays moved the team's chance to win, added up (1.0 is one win).",
+    "wpa": "Win probability added: how much the player's plays moved the team's chance to win, added up (1.0 is one "
+           "win).",
     "pli": "The average leverage of the player's plate appearances (1.0 is an average situation).",
     "sr": "Success rate: the share of the player's plate appearances that raised run expectancy.",
     "pa_re24": "The plate appearances PRV and RE24 were measured on.",
@@ -449,7 +531,8 @@ COLUMNS = {
     "pregame_home_win_prob": "The home team's chance to win the morning of the game.",
     "pregame_home_runs": "The runs PEAR projected for the home team.",
     "pregame_away_runs": "The runs PEAR projected for the away team.",
-    "pregame_total": "The total runs PEAR projected.",
+    "pregame_total": "The total runs PEAR projected. Points in football, basketball and volleyball, from the ratings "
+                     "both teams took into the game.",
     "pregame_before_game": "True when the pregame numbers come from the ratings as they stood before the game.",
 
     "through": "An intentional walk in `decisions`: the `seq` of the last play it is graded through.",

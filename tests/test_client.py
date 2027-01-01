@@ -770,3 +770,46 @@ def test_columns_says_what_a_column_means():
     assert {"pli", "p_gmli"} <= set(Pear.columns("leverage")["column"])
     assert Pear.columns("d_obp").loc[0, "meaning"].startswith("Allowed by the team's pitching and defense")
     assert len(Pear.columns()) > 300 and (Pear.columns()["meaning"].str.len() > 3).all()
+
+
+def test_other_sports_take_their_own_paths_and_keep_their_columns():
+    """Football, basketball and volleyball: the sport is spelled as the API's paths are, ratings take a season (and
+    football a week), win chances stay 0 to 1 and the tables keep the API's columns."""
+    game = {"game_id": "M2700001", "date": "2026-11-01", "home_team": "Villanova", "away_team": "Notre Dame",
+            "home_win_prob": 0.5, "pregame_win_prob": 0.7332, "pregame_margin": 6.72, "margin": 0.13}
+    routes = Routes({
+        "football/fbs/ratings": {"season": 2026, "week": 5, "teams": [{"Team": "Georgia", "power_rating": 33.1,
+                                                                    "conference_wins": 8, "PCR": 1}], "count": 1},
+        "mens-basketball/d1/ratings": {"season": 2027, "date": "2026-12-30", "count": 1, "teams": [
+            {"Team": "Duke", "power_rating": 36.8, "TSR_Rank": 1, "Pre_TSR": 36.9, "raw_TSR": 40.1, "GC_Plus": 30.0,
+             "Proj_Wins": 28.1}]},
+        "mens-basketball/d1/schedule": {"season": 2027, "count": 1, "games": [game]},
+        "mens-basketball/d1/games": {"season": 2027, "date": "2026-11-01", "count": 1, "games": [game]},
+        "womens-volleyball/d1/matchup": {"home_win_prob": 0.9316, "away_win_prob": 0.0684, "margin": 4.94},
+        "womens-volleyball/d1/conference-logo/Big%20Ten": FakeResponse(content=b"png"),
+        "conference-logo/SEC": FakeResponse(content=b"sec"),
+        "football/fcs/preseason": FakeResponse(404, {"detail": "FCS football has no preseason ratings"}),
+        "football/fbs/preseason": {"season": 2026, "count": 1, "teams": [{"Team": "Ohio State", "rank": 1,
+                                                                        "power_rating": 29.57}]},
+    })
+    pear = client(routes)
+    football = pear.ratings(sport="football", division="fbs", week=5)
+    assert list(football.columns) == ["team", "rating", "conf_wins", "pcr"] and football.attrs["week"] == 5
+    assert routes.calls[-1]["params"] == {"week": 5}
+    hoops = pear.ratings(sport="mens_basketball", season=2027)
+    assert list(hoops.columns) == ["team", "rating", "rating_rank", "preseason_rating", "rtsr", "control_plus",
+                                   "projected_wins"]
+    assert list(pear.schedule(sport="Mens Basketball").columns) == list(game)
+    assert list(pear.games("2026-11-01", sport="mens-basketball").columns) == list(game)
+    assert "season" not in routes.calls[-1]["params"]
+    assert pear.matchup("Texas", "Nebraska", sport="womens-volleyball")["home_win_prob"] == 0.9316
+    assert pear.conference_logo("Big Ten", sport="womens-volleyball") == b"png" and pear.conference_logo("SEC") == b"sec"
+    assert list(pear.preseason(2026, sport="football", division="fbs").columns) == ["team", "rank", "rating"]
+    with pytest.raises(NotFoundError):
+        pear.preseason(2026, sport="football", division="fcs")
+    for bad in (lambda: pear.ratings("2026-11-01", sport="football", division="fbs"), lambda: pear.ratings(season=2026),
+                lambda: pear.ratings(sport="mens-basketball", week=3), lambda: pear.games(week=3),
+                lambda: pear.ratings(sport="football", division="d1"),
+                lambda: pear.stats(2026, sport="football", division="fbs")):
+        with pytest.raises(ValueError):
+            bad()

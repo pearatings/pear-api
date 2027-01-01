@@ -1,4 +1,5 @@
-"""The `Pear` client: one method per kind of PEARatings data (baseball and softball).
+"""The `Pear` client: one method per kind of PEARatings data. Baseball and softball in full; football, men's and
+women's basketball and women's volleyball with their ratings and schedule numbers (OTHER_SPORTS).
 
 Return values follow two rules:
 - One table comes back as a pandas DataFrame. Everything else in the response (the data date, season, totals, ...)
@@ -30,7 +31,9 @@ from .errors import (APIError, AuthenticationError, InvalidRequestError, NotFoun
                      RateLimitError, TierError)
 
 DEFAULT_BASE_URL = "https://api.pearatings.com"
-DIVISIONS = {"baseball": ("d1", "d2", "d3", "naia", "juco"), "softball": ("d1", "d2", "d3")}
+OTHER_SPORTS = ("football", "mens-basketball", "womens-basketball", "womens-volleyball")
+DIVISIONS = {"baseball": ("d1", "d2", "d3", "naia", "juco"), "softball": ("d1", "d2", "d3"),
+             "football": ("fbs", "fcs"), **{sport: ("d1", "d2", "d3") for sport in OTHER_SPORTS[1:]}}
 _ERRORS = {400: InvalidRequestError, 401: AuthenticationError, 403: AuthenticationError, 404: NotFoundError,
            422: InvalidRequestError, 429: RateLimitError}
 _PAGE = 200  # the API's largest page for the player leaderboard and Lookup
@@ -51,6 +54,13 @@ _RENAME = {
     "home_pr": "home_rating", "away_pr": "away_rating", "game_quality": "gqi",
     "pear": "line", "formatted_spread": "line", "is_conference_game": "conference_game",
     "home_wp": "home_win_prob", "year": "season", "team_name": "team", "data_date": "date",
+    "pre_tsr": "preseason_rating", "pre_tsr_rank": "preseason_rating_rank", "pre_adjo": "preseason_adjo",
+    "pre_adjd": "preseason_adjd", "pre_o": "preseason_offense", "pre_d": "preseason_defense",
+    "raw_tsr": "rtsr", "raw_tsr_rank": "rtsr_rank", "raw_wab": "rwab", "raw_wab_rank": "rwab_rank",
+    "gc": "game_control", "gc_rank": "game_control_rank", "gc_plus": "control_plus",
+    "gc_plus_rank": "control_plus_rank", "gc_games": "game_control_games",
+    "conference_wins": "conf_wins", "conference_losses": "conf_losses",
+    "proj_wins": "projected_wins", "proj_losses": "projected_losses",
 }
 _PROJECTION = {
     "record_wins": "wins", "record_losses": "losses", "conf_record_wins": "conf_wins",
@@ -223,6 +233,11 @@ def _drop_none(d: Optional[dict]) -> Optional[dict]:
 
 def _csv(values: Union[None, str, Iterable[str]]) -> Optional[str]:
     return values if values is None or isinstance(values, str) else ",".join(values)
+
+
+def _sport(sport: str) -> str:
+    """A sport as the API's paths spell it: "mens_basketball" and "Mens Basketball" are "mens-basketball"."""
+    return re.sub(r"[\s_]+", "-", str(sport).strip().lower())
 
 
 def _seg(text: str) -> str:
@@ -498,10 +513,15 @@ class Pear:
         return self._request("POST", path, json=body or {}).json()
 
     @staticmethod
-    def _div(sport: str, division: str) -> str:
-        sport, division = sport.lower(), division.lower()
+    def _div(sport: str, division: str, others: bool = False) -> str:
+        """The path's sport/division. `others`: the method also serves football, basketball and volleyball."""
+        sport, division = _sport(sport), division.lower()
         if division not in DIVISIONS.get(sport, ()):
             raise ValueError(f"Unknown sport/division {sport}/{division}; choose from {DIVISIONS}")
+        if sport in OTHER_SPORTS and not others:
+            raise ValueError(f"{sport} has ratings, preseason, teams, conference_ratings, logo, conference_logo, "
+                             "games, schedule, changes, matchup and team_schedule; everything else is baseball and "
+                             "softball only")
         return f"{sport}/{division}"
 
     def _known(self, team: str, where: str, season: Optional[int] = None) -> str:
@@ -561,22 +581,45 @@ class Pear:
 
     # ------------------------------------------------------------------ teams and ratings
 
-    def ratings(self, date: Optional[Date] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+    def ratings(self, date: Optional[Date] = None, *, sport: str = "baseball", division: str = "d1",
+                season: Optional[int] = None, week: Optional[int] = None) -> pd.DataFrame:
         """Every team's Team Strength Rating (`rating`), PCR, RQI, SOS, SOR, WAB, quadrant records, RPI (with its
         SOS and quadrants), KPI, killshots and projected record. Current by default; pass a `date` ("2027-04-18" or
         a date) for the ratings as they stood that day (current season only; Plus tier). attrs: date (of the
-        ratings used). Past seasons: stats(season) for the final numbers, daily_ratings() day by day (Max tier)."""
+        ratings used). Past seasons: stats(season) for the final numbers, daily_ratings() day by day (Max tier).
+
+        Football, basketball and volleyball (sport="football", "mens-basketball", "womens-basketball",
+        "womens-volleyball"): `rating` with PEAR's own numbers for the sport (football: offensive_rating,
+        defensive_rating, pcr, resume_quality, sos; basketball: adjo, adjd, tempo, pcr, rq, sos, quadrant records,
+        form, the four factors, expected points, game control; volleyball: adjo, adjd, adjusted sideout
+        percentages, pcr, rq, sos, form, killshots). `season` gives a past season's final ratings, and football's `week` the
+        ratings as of a week; they take no `date`. attrs: season, and date or week."""
+        where = self._div(sport, division, True)
+        if _sport(sport) in OTHER_SPORTS:
+            if date is not None:
+                raise ValueError(f"ratings(date) is baseball and softball only; {_sport(sport)} takes season= "
+                                 "(and football week=)")
+            if week is not None and _sport(sport) != "football":
+                raise ValueError("week= is football only")
+            return _table(self.get(f"{where}/ratings", season=season, week=week), "teams")
+        if season is not None or week is not None:
+            raise ValueError("ratings(season=, week=) is for football, basketball and volleyball; a past baseball or "
+                             "softball season is stats(season)")
         if isinstance(date, _dt.date):
             date = date.isoformat()
-        path = f"{self._div(sport, division)}/ratings" + (f"/{_seg(date)}" if date else "")
+        path = f"{where}/ratings" + (f"/{_seg(date)}" if date else "")
         return _table(self.get(path), "teams")
 
     @_many_seasons
     def preseason(self, season: int, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
         """A season's preseason ratings: the projection the season started from. D1 baseball has them back to
-        2001; D2 and JUCO baseball and softball from 2022; D3 and NAIA baseball from 2023."""
-        df = _table(self.get(f"{self._div(sport, division)}/preseason", season=season), "teams")
-        return df.drop(columns="rank") if "rank" in df.columns and df["rank"].equals(df["pcr"]) else df
+        2001; D2 and JUCO baseball and softball from 2022; D3 and NAIA baseball from 2023. FBS football from 2015
+        (rating with its two parts, preseason_offense and preseason_defense) and basketball from 2022 (men's D1
+        from 2017; pre_o and pre_d are the rating's offense and defense parts). FCS football and volleyball have
+        none: NotFoundError."""
+        df = _table(self.get(f"{self._div(sport, division, True)}/preseason", season=season), "teams")
+        same = "rank" in df.columns and "pcr" in df.columns and df["rank"].equals(df["pcr"])
+        return df.drop(columns="rank") if same else df
 
     @_many_seasons
     def stats(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
@@ -602,7 +645,7 @@ class Pear:
     def teams(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> List[str]:
         """Team names, in the spelling the API uses. A team name you pass that differs only by case, spaces or
         punctuation is corrected for you; an unknown one raises NotFoundError naming the closest teams."""
-        return self.get(f"{self._div(sport, division)}/teams", season=season)["teams"]
+        return self.get(f"{self._div(sport, division, True)}/teams", season=season)["teams"]
 
     @_many_seasons
     def combined_ratings(self, season: Optional[int] = None, *, sport: str = "baseball") -> pd.DataFrame:
@@ -610,19 +653,23 @@ class Pear:
         calibrated_rating, division. Baseball is D1, D2, D3, NAIA and JUCO, since 2022; softball D1, D2 and D3,
         since 2021. A past season's are its final ratings. The gap between two divisions is one number for every
         season, softball's fit on 2025 and 2026 games only."""
-        if sport not in DIVISIONS:
-            raise ValueError(f"Unknown sport {sport}")
+        if sport not in ("baseball", "softball"):
+            raise ValueError(f"combined_ratings is baseball and softball only, not {sport}")
         return _records(self.get(f"{sport}/combined-ratings", season=season))
 
     def logo(self, team: str, *, sport: str = "baseball", division: str = "d1", variant: Optional[str] = None) -> bytes:
         """A team's logo as PNG bytes. `variant="dark"` gives the version drawn for dark backgrounds where there
         is one. Save it with open("logo.png", "wb").write(pear.logo("LSU"))."""
-        where = self._div(sport, division)
+        where = self._div(sport, division, True)
         return self._for_team(lambda t: self._request("GET", f"{where}/logo/{_seg(t)}",
                                                       params={"variant": variant}).content, team, where)
 
-    def conference_logo(self, conference: str) -> bytes:
-        """A conference's logo as PNG bytes."""
+    def conference_logo(self, conference: str, *, sport: str = "baseball", division: str = "d1") -> bytes:
+        """A conference's logo as PNG bytes. Baseball and softball share one set of D1 logos; football, basketball
+        and volleyball have their own for each division, so pass `sport` and `division` for those."""
+        if _sport(sport) in OTHER_SPORTS:
+            where = self._div(sport, division, True)
+            return self._request("GET", f"{where}/conference-logo/{_seg(conference)}").content
         return self._request("GET", f"conference-logo/{_seg(conference)}").content
 
     def team_info(self, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
@@ -635,7 +682,7 @@ class Pear:
                            division: str = "d1") -> pd.DataFrame:
         """Each conference's strength for a season (default: current; past seasons at the end), strongest first:
         teams, avg_rating, median_rating, best_team and best_team_rating, best_pcr, rank. attrs: season, date."""
-        return _table(self.get(f"{self._div(sport, division)}/conference-ratings", season=season), "conferences")
+        return _table(self.get(f"{self._div(sport, division, True)}/conference-ratings", season=season), "conferences")
 
     @_many_seasons
     def park_factors(self, season: Optional[int] = None, *, sport: str = "baseball",
@@ -709,25 +756,36 @@ class Pear:
     # ------------------------------------------------------------------ projections
 
     def games(self, date: Optional[Date] = None, *, team: Optional[str] = None, conference: Optional[str] = None,
-              season: Optional[int] = None, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
+              season: Optional[int] = None, sport: str = "baseball", division: str = "d1",
+              week: Optional[int] = None) -> pd.DataFrame:
         """Games on a date (default: today, or the next day with games) with PEAR's `line`, home_win_prob (0 to
         1) and game quality (`gqi`); `score` once played; `neutral` for a neutral site. Filter by `team` or
         `conference`; with a `season` and no date, that is all of the team's or conference's season. `season`
         defaults to the date's year. home_win_prob is from the newest ratings: for each game's chance as it stood
-        before the game see pregame(). attrs: date, count."""
+        before the game see pregame(). attrs: date, count.
+
+        Football, basketball and volleyball: the columns of their schedule() (the projection going into the game as
+        pregame_win_prob, pregame_margin and pregame_total, beside the newest ratings' home_win_prob, margin, total
+        and line), and the season comes from the date. Football also takes `week` (0 is the postseason)."""
         if isinstance(date, _dt.date):
             date = date.isoformat()
-        if date and season is None:
+        other = _sport(sport) in OTHER_SPORTS
+        if week is not None and _sport(sport) != "football":
+            raise ValueError("week= is football only")
+        if date and season is None and not other:
             season = int(date[:4])
-        where = self._div(sport, division)
+        where = self._div(sport, division, True)
 
         def call(t):
-            return _table(self.get(f"{where}/games", date=date, team=t, conference=conference, season=season), "games")
+            return _table(self.get(f"{where}/games", date=date, team=t, conference=conference, season=season,
+                                   week=week), "games")
         df = call(team)
         if team and season is not None and date is None:
             if not len(df) or not (df["home_team"].eq(team) | df["away_team"].eq(team)).any():
                 fixed = self._known(team, where, season)
                 df = call(fixed) if fixed != team else df
+        if other:
+            return df
         if "location" in df.columns:   # the API's Home / Away here says nothing: home_team and away_team do
             attrs = df.attrs
             df.insert(list(df.columns).index("location"), "neutral", df["location"] == "Neutral")
@@ -746,9 +804,16 @@ class Pear:
         with nothing to show (hits and ballpark in JUCO, `time` in most past seasons) is empty. attrs: season, count.
 
         pregame_win_prob is the home team's chance going into the game, the one to test predictions on;
-        home_win_prob, spread and line are from the newest ratings, which already count a finished game's result."""
-        return _fixed(_table(self.get(f"{self._div(sport, division)}/schedule", season=season), "games"),
-                      _SCHEDULE_COLUMNS)
+        home_win_prob, spread and line are from the newest ratings, which already count a finished game's result.
+
+        Football, basketball and volleyball: game_id, date, time, home_team, away_team and their conferences,
+        neutral, conference_game, status, scores, the park and media, with the projection twice: pregame_win_prob,
+        pregame_margin and pregame_total as they stood going into the game (a finished game: from the ratings both
+        teams took into it), and home_win_prob, margin, total and line from the newest ratings. Margins are the
+        home side's. Football has week and postseason, and its pregame columns start in 2026; volleyball's scores
+        are sets won, with set_scores, its margin points per set."""
+        df = _table(self.get(f"{self._div(sport, division, True)}/schedule", season=season), "games")
+        return df if _sport(sport) in OTHER_SPORTS else _fixed(df, _SCHEDULE_COLUMNS)
 
     @_many_seasons
     def pregame(self, season: Optional[int] = None, *, sport: str = "baseball", division: str = "d1") -> pd.DataFrame:
@@ -780,7 +845,8 @@ class Pear:
         """The games that changed since a date or time (UTC unless it carries an offset), one row per game, oldest
         change first: game_id, `changes` (a list: added, removed, rescheduled, teams, site, final, score, called_off,
         box_score), changed_at, and the game as it stood then (date, time, home_team, away_team, neutral, status,
-        home_score, away_score).
+        home_score, away_score). Football, basketball and volleyball keep the log for the season in progress only
+        and have no box_score change.
 
         attrs: as_of (pass it as the next call's `since`), tracked_since (when the log starts) and complete (False
         when `since` is before that: fetch everything once).
@@ -789,13 +855,15 @@ class Pear:
             last = new.attrs["as_of"]"""
         if isinstance(since, _dt.date):
             since = since.isoformat()
-        return _table(self.get(f"{self._div(sport, division)}/changes", since=since, season=season), "games")
+        return _table(self.get(f"{self._div(sport, division, True)}/changes", since=since, season=season), "games")
 
     def matchup(self, away: str, home: str, *, neutral: bool = False, season: Optional[int] = None,
                 sport: str = "baseball", division: str = "d1") -> dict:
         """Projected line and win probabilities for any two teams: spread, line, home_win_prob and away_win_prob
-        (0 to 1), gqi, home_rating, away_rating."""
-        where = self._div(sport, division)
+        (0 to 1), gqi, home_rating, away_rating. Football, basketball and volleyball: `margin` (the home side's) in
+        place of spread, with total, home_pts and away_pts (volleyball: set_score_probs, margin in points per
+        set)."""
+        where = self._div(sport, division, True)
 
         def call(away, home):
             return self.post(f"{where}/matchup", {"away_team": away, "home_team": home, "neutral": neutral,
@@ -808,6 +876,8 @@ class Pear:
                 raise failed
             out = call(*fixed)
         out = _keys(out)
+        if _sport(sport) in OTHER_SPORTS:
+            return out
         for side in ("home_win_prob", "away_win_prob"):
             if isinstance(out.get(side), (int, float)):
                 out[side] = round(out[side] / 100, 4)
@@ -818,13 +888,18 @@ class Pear:
                       division: str = "d1") -> pd.DataFrame:
         """A team's full season, one row per game with its projection or result: date, opponent, location (home,
         away, neutral), scores, result, team_win_prob, line, gqi, the opponent's pcr and rating rank, line score,
-        game_id. attrs: team, date (of the data)."""
-        where = self._div(sport, division)
+        game_id. attrs: team, date (of the data).
+
+        Football, basketball and volleyball: every game from the team's side: opponent and its ranks, location,
+        won, team_score, opponent_score, and the projection twice: pregame_win_prob, pregame_margin and
+        pregame_total as they stood going into the game, win_prob, margin, total and line from the newest
+        ratings. attrs: team, season."""
+        where = self._div(sport, division, True)
         df = self._for_team(lambda t: _table(self.post(f"{where}/team-schedule", {"team_name": t, "season": season}),
                                              "schedule"), team, where, season, empty=lambda df: df.empty)
         if "location" in df.columns:
             df["location"] = df["location"].str.lower()
-        return _fixed(df, _TEAM_SCHEDULE_COLUMNS)
+        return df if _sport(sport) in OTHER_SPORTS else _fixed(df, _TEAM_SCHEDULE_COLUMNS)
 
     @_many_seasons
     def team_game_log(self, team: str, season: Optional[int] = None, *, sport: str = "baseball",

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pearatings"
 dynamic = ["version"]
-description = "Python client for the PEARatings college baseball and softball data API"
+description = "Python client for the PEARatings college sports data API: baseball, softball, football, basketball and volleyball"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
